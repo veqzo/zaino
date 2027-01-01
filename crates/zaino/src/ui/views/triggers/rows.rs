@@ -1,24 +1,50 @@
 //! Compact trigger rows, inline delete confirmation, menu, and details (`DESIGN.md` §18.2–§18.4).
 
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::time::Instant;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, MouseButton, ParentElement as _, ScrollAnchor,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, MouseButton,
+    ParentElement as _, ScrollAnchor, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div,
 };
 use zaino_protocol::{Heartbeat, PrWatch, Schedule};
 
 use crate::assets::FontFamilies;
-use crate::daemon_client::{TriggerAction, TriggerKind};
+use crate::daemon_client::TriggerKind;
 use crate::model::triggers::{
     TriggerDot, TriggerKey, TriggerSortBucket, TriggerStateView, TriggersViewModel,
     format::usage_wait_harness_name, format_trigger_time, heartbeat_state, pr_watch_state,
     pr_watch_time_text, schedule_state, trigger_time_tooltip,
 };
 use crate::theme::{colors, tabular_figures, unit};
-use crate::ui::components::{Button, button};
+use crate::ui::sync_row::PulseRing;
 
 use super::details::render_details;
-use super::{TriggersEvent, TriggersPage};
+use super::motion;
+use super::row_menu::{render_inline_delete, render_row_menu};
+use super::TriggersPage;
+
+#[derive(Clone, Copy)]
+pub(super) struct RowAnim<'a> {
+    pub(super) now: Instant,
+    pub(super) animate: bool,
+    pub(super) details_progress: f32,
+    pub(super) closing: Option<&'a (TriggerKey, f32)>,
+}
+
+fn row_signature(item: &RowItem<'_>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    item.name.hash(&mut hasher);
+    item.subtitle.hash(&mut hasher);
+    item.time_text.hash(&mut hasher);
+    item.state.text.hash(&mut hasher);
+    item.state.secondary.hash(&mut hasher);
+    (item.state.dot as u8).hash(&mut hasher);
+    hasher.finish()
+}
 
 pub(super) struct RowItem<'a> {
     pub(super) key: TriggerKey,
@@ -247,19 +273,25 @@ fn pr_watch_row_item<'a>(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "Row state, focus, and animation maps live on TriggersPage")]
 pub(super) fn render_section(
     kind: TriggerKind,
     items: Vec<RowItem<'_>>,
     model: &TriggersViewModel,
     fonts: &FontFamilies,
     connected: bool,
+    row_focus: &mut BTreeMap<TriggerKey, FocusHandle>,
+    pulses: &mut BTreeMap<TriggerKey, Entity<PulseRing>>,
+    row_fades: &mut BTreeMap<TriggerKey, (u64, Instant)>,
+    anim: RowAnim<'_>,
     window: &mut Window,
     cx: &mut Context<TriggersPage>,
-) -> Option<Div> {
+) -> Option<(Div, bool)> {
     if items.is_empty() {
         return None;
     }
     let count = items.len();
+    let mut needs_frame = false;
     let mut section = div().flex().flex_col().gap(unit(4.0)).child(
         div()
             .pt(unit(6.0))
@@ -283,19 +315,28 @@ pub(super) fn render_section(
             ),
     );
     for item in items {
-        section = section.child(render_row(&item, model, fonts, connected, window, cx));
+        let (row, active) = render_row(
+            &item, model, fonts, connected, row_focus, pulses, row_fades, anim, window, cx,
+        );
+        needs_frame |= active;
+        section = section.child(row);
     }
-    Some(section)
+    Some((section, needs_frame))
 }
 
+#[expect(clippy::too_many_arguments, reason = "Row state, focus, and animation maps live on TriggersPage")]
 fn render_row(
     item: &RowItem<'_>,
     model: &TriggersViewModel,
     fonts: &FontFamilies,
     connected: bool,
+    row_focus: &mut BTreeMap<TriggerKey, FocusHandle>,
+    pulses: &mut BTreeMap<TriggerKey, Entity<PulseRing>>,
+    row_fades: &mut BTreeMap<TriggerKey, (u64, Instant)>,
+    anim: RowAnim<'_>,
     window: &mut Window,
     cx: &mut Context<TriggersPage>,
-) -> Div {
+) -> (Div, bool) {
     let key = item.key.clone();
     let confirming = model
         .confirm_delete
@@ -304,8 +345,20 @@ fn render_row(
     if confirming {
         let busy = model.busy.as_ref() == Some(&key);
         let running = item.state.dot == TriggerDot::SuccessPulse;
-        return render_inline_delete(&key, running, busy, window, cx);
+        return (render_inline_delete(&key, running, busy, window, cx), false);
     }
+
+    let sig = row_signature(item);
+    let fade_start = match row_fades.get(&key) {
+        Some((prev_sig, started)) if *prev_sig == sig => *started,
+        _ => {
+            row_fades.insert(key.clone(), (sig, anim.now));
+            anim.now
+        }
+    };
+    let (fade_progress, fade_active) =
+        motion::eased_progress(Some(fade_start), anim.now, motion::ROW_FADE_DURATION, anim.animate);
+    let row_opacity = fade_progress * if connected { 1.0 } else { 0.5 };
 
     let expanded = model.expanded.as_ref() == Some(&key);
     let menu_open = model.row_menu.as_ref() == Some(&key);
@@ -315,12 +368,20 @@ fn render_row(
         .filter(|(k, _)| k == &key)
         .map(|(_, msg)| msg.clone());
 
+    let focus_handle = row_focus
+        .entry(key.clone())
+        .or_insert_with(|| cx.focus_handle().tab_stop(true))
+        .clone();
+    let row_focused = focus_handle.is_focused(window);
+    let group_name = SharedString::from(format!("trigger-row-group-{:?}-{}", key.kind, key.id));
+
     let toggle_key = key.clone();
     let menu_key = key.clone();
+    let key_menu_key = key.clone();
     let right_click_key = key.clone();
     let selector_id = key.id.clone();
 
-    let dot = render_dot(item.state.dot);
+    let dot = render_dot(&key, item.state.dot, pulses, cx);
     let name_color = if item.name_found {
         colors::TEXT
     } else {
@@ -356,14 +417,16 @@ fn render_row(
             "trigger-row-{:?}-{}",
             key.kind, key.id
         )))
+        .group(group_name.clone())
+        .track_focus(&focus_handle)
         .debug_selector(move || format!("trigger-card-{selector_id}"))
         .anchor_scroll(item.anchor.clone())
         .relative()
         .h(unit(44.0))
         .px(unit(10.0))
         .rounded(unit(9.0))
+        .opacity(row_opacity)
         .when(menu_open, |el| el.bg(colors::BG_HOVER.to_hsla()))
-        .when(!connected, |el| el.opacity(0.5))
         .when(connected, |el| {
             el.cursor_pointer()
                 .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
@@ -377,6 +440,26 @@ fn render_row(
                         cx.stop_propagation();
                     }),
                 )
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                    let m = event.keystroke.modifiers;
+                    let shift_f10 = event.keystroke.key == "f10"
+                        && m.shift
+                        && !m.control
+                        && !m.platform
+                        && !m.alt;
+                    let menu_key_pressed = event.keystroke.key == "menu"
+                        && !m.shift
+                        && !m.control
+                        && !m.platform
+                        && !m.alt;
+                    if shift_f10 || menu_key_pressed {
+                        this.open_row_menu(key_menu_key.clone(), cx);
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "escape" && menu_open {
+                        this.close_row_menu(cx);
+                        cx.stop_propagation();
+                    }
+                }))
         })
         .flex()
         .items_center()
@@ -432,7 +515,13 @@ fn render_row(
         .child(render_row_state(item, state_color));
 
     if connected {
-        row = row.child(render_row_menu_button(&key, menu_key, cx));
+        row = row.child(render_row_menu_button(
+            &key,
+            menu_key,
+            group_name,
+            menu_open || row_focused,
+            cx,
+        ));
     }
 
     let mut wrapper = div().relative().flex().flex_col().child(row);
@@ -448,9 +537,20 @@ fn render_row(
         );
     }
     if expanded {
-        wrapper = wrapper.child(render_details(item, model, fonts, window, cx));
+        wrapper = wrapper.child(render_details(
+            item,
+            model,
+            fonts,
+            anim.details_progress,
+            window,
+            cx,
+        ));
+    } else if let Some((closing_key, progress)) = anim.closing
+        && closing_key == &key
+    {
+        wrapper = wrapper.child(render_details(item, model, fonts, *progress, window, cx));
     }
-    wrapper
+    (wrapper, fade_active)
 }
 
 fn render_row_state(item: &RowItem<'_>, state_color: crate::theme::ColorToken) -> Div {
@@ -475,6 +575,8 @@ fn render_row_state(item: &RowItem<'_>, state_color: crate::theme::ColorToken) -
 fn render_row_menu_button(
     key: &TriggerKey,
     menu_key: TriggerKey,
+    group_name: SharedString,
+    visible: bool,
     cx: &mut Context<TriggersPage>,
 ) -> gpui::Stateful<Div> {
     let menu_sel = key.id.clone();
@@ -492,6 +594,8 @@ fn render_row_menu_button(
         .justify_center()
         .text_size(unit(14.0))
         .text_color(colors::TEXT_3.to_hsla())
+        .opacity(if visible { 1.0 } else { 0.0 })
+        .group_hover(group_name, |s| s.opacity(1.0))
         .hover(|s| {
             s.bg(colors::BG_SELECTED.to_hsla())
                 .text_color(colors::TEXT.to_hsla())
@@ -503,7 +607,24 @@ fn render_row_menu_button(
         .child("⋯")
 }
 
-fn render_dot(dot: TriggerDot) -> Div {
+fn render_dot(
+    key: &TriggerKey,
+    dot: TriggerDot,
+    pulses: &mut BTreeMap<TriggerKey, Entity<PulseRing>>,
+    cx: &mut Context<TriggersPage>,
+) -> Div {
+    if dot == TriggerDot::SuccessPulse {
+        let debug_id = format!("trigger-pulse-{}", key.id);
+        let entity = pulses
+            .entry(key.clone())
+            .or_insert_with(|| cx.new(|_| PulseRing::new(debug_id, colors::SUCCESS)))
+            .clone();
+        entity.update(cx, |ring, cx| ring.configure(true, colors::SUCCESS, cx));
+        return div().flex_shrink_0().child(entity);
+    }
+    if let Some(entity) = pulses.get(key) {
+        entity.update(cx, |ring, cx| ring.configure(false, colors::SUCCESS, cx));
+    }
     let color = match dot {
         TriggerDot::None => colors::TRANSPARENT,
         TriggerDot::Muted => colors::IDLE,
@@ -517,200 +638,4 @@ fn render_dot(dot: TriggerDot) -> Div {
         .h(unit(6.0))
         .rounded_full()
         .bg(color.to_hsla())
-}
-
-fn render_inline_delete(
-    key: &TriggerKey,
-    running: bool,
-    busy: bool,
-    window: &mut Window,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    let kind = key.kind;
-    let id = key.id.clone();
-    let sel_id = id.clone();
-    let confirm_sel = id.clone();
-    let cancel_sel = id.clone();
-    let mut text = format!("Delete this {} and its history?", kind.label());
-    if running {
-        text.push_str(" The current run stops.");
-    }
-    div()
-        .debug_selector(move || format!("trigger-delete-confirm-{sel_id}"))
-        .h(unit(44.0))
-        .px(unit(10.0))
-        .rounded(unit(9.0))
-        .bg(colors::DANGER_BG.to_hsla())
-        .border_1()
-        .border_color(colors::DANGER_BORDER.to_hsla())
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(unit(10.0))
-        .child(
-            div()
-                .text_size(unit(12.5))
-                .text_color(colors::TEXT.to_hsla())
-                .child(text),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(unit(8.0))
-                .child(
-                    button(
-                        SharedString::from(format!("trigger-cancel-delete-{kind:?}-{id}")),
-                        Button::Bordered,
-                        true,
-                        window,
-                        cx,
-                    )
-                    .debug_selector(move || format!("trigger-cancel-delete-{cancel_sel}"))
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_delete(cx)))
-                    .child("Cancel"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "trigger-confirm-delete-{kind:?}-{id}"
-                        )))
-                        .debug_selector(move || format!("trigger-confirm-delete-{confirm_sel}"))
-                        .px(unit(10.0))
-                        .h(unit(28.0))
-                        .rounded(unit(8.0))
-                        .flex()
-                        .items_center()
-                        .text_size(unit(12.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(colors::DANGER.to_hsla())
-                        .when(!busy, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.run_action(kind, id.clone(), TriggerAction::Delete, cx);
-                                }))
-                        })
-                        .child("Delete"),
-                ),
-        )
-}
-
-fn render_row_menu(item: &RowItem<'_>, cx: &mut Context<TriggersPage>) -> gpui::Deferred {
-    let key = item.key.clone();
-    let edit_key = key.clone();
-    let toggle_key = key.clone();
-    let delete_key = key.clone();
-    let delete_label = item.name.clone();
-    let delete_running = item.state.dot == TriggerDot::SuccessPulse;
-    let toggle_action = if item.paused {
-        TriggerAction::Resume
-    } else {
-        TriggerAction::Pause
-    };
-    let open_session_id = item
-        .session_id
-        .filter(|_| key.kind != TriggerKind::Schedule)
-        .map(str::to_owned);
-
-    let mut menu = div()
-        .debug_selector(|| "trigger-row-menu".into())
-        .w(unit(180.0))
-        .p(unit(5.0))
-        .rounded(unit(12.0))
-        .bg(colors::BG_POPOVER.to_hsla())
-        .border_1()
-        .border_color(colors::BORDER_POPOVER.to_hsla())
-        .flex()
-        .flex_col()
-        .child(menu_item(
-            "row-menu-edit",
-            "Edit…",
-            false,
-            cx.listener(move |this, _, window, cx| {
-                this.open_edit(&edit_key, window, cx);
-                cx.stop_propagation();
-            }),
-        ))
-        .child(menu_item(
-            "row-menu-toggle",
-            if item.paused { "Resume" } else { "Pause" },
-            false,
-            cx.listener(move |this, _, _, cx| {
-                this.close_row_menu(cx);
-                this.run_action(toggle_key.kind, toggle_key.id.clone(), toggle_action, cx);
-                cx.stop_propagation();
-            }),
-        ));
-
-    if let Some(sid) = open_session_id {
-        menu = menu.child(menu_item(
-            "row-menu-open-session",
-            "Open Session",
-            false,
-            cx.listener(move |this, _, _, cx| {
-                this.close_row_menu(cx);
-                cx.emit(TriggersEvent::OpenSession(sid.clone()));
-                cx.stop_propagation();
-            }),
-        ));
-    }
-
-    menu = menu
-        .child(
-            div()
-                .my(unit(4.0))
-                .h(unit(1.0))
-                .bg(colors::BG_SEGMENT.to_hsla()),
-        )
-        .child(menu_item(
-            "row-menu-delete",
-            "Delete…",
-            true,
-            cx.listener(move |this, _, _, cx| {
-                this.close_row_menu(cx);
-                this.request_delete(
-                    delete_key.kind,
-                    delete_key.id.clone(),
-                    delete_label.clone(),
-                    delete_running,
-                    cx,
-                );
-                cx.stop_propagation();
-            }),
-        ));
-
-    crate::ui::layers::Layer::Popover.raise(
-        div()
-            .absolute()
-            .top(unit(38.0))
-            .right(unit(8.0))
-            .child(menu),
-    )
-}
-
-fn menu_item(
-    id: &'static str,
-    label: &'static str,
-    danger: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .h(unit(30.0))
-        .px(unit(10.0))
-        .rounded(unit(8.0))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .text_size(unit(12.5))
-        .text_color(if danger {
-            colors::DANGER.to_hsla()
-        } else {
-            colors::TEXT_BODY.to_hsla()
-        })
-        .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
-        .on_click(on_click)
-        .child(label)
 }

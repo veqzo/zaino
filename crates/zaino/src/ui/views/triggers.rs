@@ -8,6 +8,7 @@ mod header;
 mod motion;
 mod pickers;
 mod requests;
+mod row_menu;
 mod rows;
 
 use std::collections::BTreeMap;
@@ -53,6 +54,10 @@ pub(crate) struct TriggersPage {
     /// The target of a clicked notification, until it was drawn once.
     reveal: Option<TriggerNoticeTarget>,
     pub(super) details_opened_at: Option<Instant>,
+    pub(super) details_closing: Option<(TriggerKey, Instant)>,
+    pub(crate) row_focus: BTreeMap<TriggerKey, gpui::FocusHandle>,
+    pub(super) pulses: BTreeMap<TriggerKey, gpui::Entity<crate::ui::sync_row::PulseRing>>,
+    pub(super) row_fades: BTreeMap<TriggerKey, (u64, Instant)>,
     pub(super) countdown_active: bool,
     fonts: FontFamilies,
     runtime: Arc<Runtime>,
@@ -73,6 +78,10 @@ impl TriggersPage {
             scroll: ScrollHandle::new(),
             reveal: None,
             details_opened_at: None,
+            details_closing: None,
+            row_focus: BTreeMap::new(),
+            pulses: BTreeMap::new(),
+            row_fades: BTreeMap::new(),
             countdown_active: false,
             fonts,
             runtime,
@@ -98,6 +107,13 @@ impl TriggersPage {
         };
         self.request_shown_at.clear();
         self.changed_request_notice = None;
+        if !client_is_missing {
+            self.details_opened_at = None;
+            self.details_closing = None;
+            self.row_focus.clear();
+            self.pulses.clear();
+            self.row_fades.clear();
+        }
         cx.emit(TriggersEvent::WaitingCountChanged);
         cx.notify();
     }
@@ -430,15 +446,25 @@ impl Render for TriggersPage {
         } else {
             motion::ensure_countdown_timer(&mut self.countdown_active, window, cx);
             let animate = motion::should_animate(window, cx);
-            let (_, active) = motion::eased_progress(
+            let (details_progress, details_active) = motion::eased_progress(
                 self.details_opened_at,
                 now_instant,
                 motion::DETAILS_DURATION,
                 animate,
             );
-            if active {
-                crate::ui::next_motion_frame(window);
+            let closing_state = self.details_closing.clone().and_then(|(k, started)| {
+                let (p, active) =
+                    motion::eased_progress(Some(started), now_instant, motion::DETAILS_DURATION, animate);
+                if active {
+                    Some((k, 1.0 - p))
+                } else {
+                    None
+                }
+            });
+            if closing_state.is_none() {
+                self.details_closing = None;
             }
+            let mut needs_frame = details_active || closing_state.is_some();
             let mut hb = rows::collect_heartbeat_items(&self.model, now_secs);
             let mut sc = rows::collect_schedule_items(&self.model, now_secs);
             let mut pw = rows::collect_pr_watch_items(&self.model, now_secs);
@@ -453,38 +479,45 @@ impl Render for TriggersPage {
                 self.reveal = None;
                 scroll_after_frame(anchor, window, cx);
             }
-            if let Some(sec) = rows::render_section(
-                TriggerKind::Heartbeat,
-                hb,
-                &self.model,
-                &self.fonts,
-                connected,
-                window,
-                cx,
-            ) {
-                column = column.child(sec);
+            let live_keys: std::collections::BTreeSet<TriggerKey> = hb
+                .iter()
+                .chain(&sc)
+                .chain(&pw)
+                .map(|i| i.key.clone())
+                .collect();
+            self.row_focus.retain(|k, _| live_keys.contains(k));
+            self.pulses.retain(|k, _| live_keys.contains(k));
+            self.row_fades.retain(|k, _| live_keys.contains(k));
+            let anim = rows::RowAnim {
+                now: now_instant,
+                animate,
+                details_progress,
+                closing: closing_state.as_ref(),
+            };
+            for (kind, items) in [
+                (TriggerKind::Heartbeat, hb),
+                (TriggerKind::Schedule, sc),
+                (TriggerKind::PrWatch, pw),
+            ] {
+                if let Some((sec, sec_active)) = rows::render_section(
+                    kind,
+                    items,
+                    &self.model,
+                    &self.fonts,
+                    connected,
+                    &mut self.row_focus,
+                    &mut self.pulses,
+                    &mut self.row_fades,
+                    anim,
+                    window,
+                    cx,
+                ) {
+                    needs_frame |= sec_active;
+                    column = column.child(sec);
+                }
             }
-            if let Some(sec) = rows::render_section(
-                TriggerKind::Schedule,
-                sc,
-                &self.model,
-                &self.fonts,
-                connected,
-                window,
-                cx,
-            ) {
-                column = column.child(sec);
-            }
-            if let Some(sec) = rows::render_section(
-                TriggerKind::PrWatch,
-                pw,
-                &self.model,
-                &self.fonts,
-                connected,
-                window,
-                cx,
-            ) {
-                column = column.child(sec);
+            if needs_frame {
+                crate::ui::next_motion_frame(window);
             }
         }
 

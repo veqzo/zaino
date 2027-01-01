@@ -24,14 +24,17 @@ impl TriggersPage {
         cx: &mut Context<Self>,
     ) {
         let key = crate::model::triggers::TriggerKey::new(kind, id);
+        let now = cx.background_executor().now();
         if self.model.expanded.as_ref() == Some(&key) {
             self.model.expanded = None;
             self.details_opened_at = None;
+            self.details_closing = Some((key, now));
             cx.notify();
             return;
         }
         self.model.expanded = Some(key.clone());
-        self.details_opened_at = Some(cx.background_executor().now());
+        self.details_opened_at = Some(now);
+        self.details_closing = None;
         self.load_history(key, cx);
     }
 }
@@ -40,11 +43,13 @@ pub(super) fn render_details(
     item: &RowItem<'_>,
     model: &TriggersViewModel,
     fonts: &FontFamilies,
+    progress: f32,
     _window: &mut Window,
     cx: &mut Context<TriggersPage>,
 ) -> Div {
     let key = item.key.clone();
     let selector_id = key.id.clone();
+    let progress = progress.clamp(0.0, 1.0);
     let mut details = div()
         .debug_selector(move || format!("trigger-history-box-{selector_id}"))
         .ml(unit(18.0))
@@ -53,6 +58,10 @@ pub(super) fn render_details(
         .mb(unit(6.0))
         .border_l_1()
         .border_color(colors::TREE_LINE.to_hsla())
+        .opacity(progress)
+        .when(progress < 1.0, |el| {
+            el.max_h(unit(420.0 * progress)).overflow_hidden()
+        })
         .flex()
         .flex_col()
         .gap(unit(8.0));

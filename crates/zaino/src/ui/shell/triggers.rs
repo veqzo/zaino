@@ -65,6 +65,7 @@ impl ZainoShell {
     pub(super) fn trigger_pill_element(
         &self,
         session_id: &str,
+        icon_only: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Option<gpui::Div> {
         use gpui::{ParentElement as _, StatefulInteractiveElement as _, Styled as _};
@@ -77,12 +78,12 @@ impl ZainoShell {
             now_secs,
         )?;
         let mut wrapper = gpui::div().relative().child(
-            crate::ui::trigger_pill::render_trigger_pill(&summary).on_click(cx.listener(
-                |shell, _, _, cx| {
+            crate::ui::trigger_pill::render_trigger_pill_compact(&summary, icon_only).on_click(
+                cx.listener(|shell, _, _, cx| {
                     shell.trigger_pill_open = !shell.trigger_pill_open;
                     cx.notify();
-                },
-            )),
+                }),
+            ),
         );
         if self.trigger_pill_open {
             let rows = crate::ui::trigger_pill::session_trigger_rows(
@@ -1638,5 +1639,68 @@ mod tests {
             view.debug_bounds("tooltip-*/15 * * * * · Europe/Berlin")
                 .is_some()
         );
+    }
+
+    #[gpui::test]
+    async fn row_menu_opens_with_shift_f10_and_menu_key(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| !m.is_empty());
+
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        let row_key = TriggerKey::new(TriggerKind::Heartbeat, "1");
+        let focus = window
+            .read_with(app, |shell, cx| {
+                shell.triggers.read(cx).row_focus.get(&row_key).cloned()
+            })
+            .expect("read window")
+            .expect("row focus handle");
+        window
+            .update(app, |_, window, cx| focus.focus(window, cx))
+            .expect("focus row");
+        view.run_until_parked_with_frame();
+
+        view.simulate_keystrokes("shift-f10");
+        view.run_until_parked_with_frame();
+        assert!(view.debug_bounds("trigger-row-menu").is_some());
+
+        view.simulate_keystrokes("escape");
+        view.run_until_parked_with_frame();
+        assert!(view.debug_bounds("trigger-row-menu").is_none());
+
+        view.simulate_keystrokes("menu");
+        view.run_until_parked_with_frame();
+        assert!(view.debug_bounds("trigger-row-menu").is_some());
+    }
+
+    #[gpui::test]
+    async fn running_trigger_shows_pulse_ring_unless_reduce_motion(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let mut heartbeats = mock.heartbeat_list().await.expect("heartbeats");
+        heartbeats[0].last_run = Some(HeartbeatRun {
+            scheduled_at: 1_800_000_000,
+            outcome: RunOutcome::Pending,
+            schedule: None,
+            reason: None,
+            cancelled_reason: None,
+            failure_reason: None,
+        });
+        mock.set_heartbeats(heartbeats);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| !m.is_empty());
+
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        view.run_until_parked_with_frame();
+        assert!(view.debug_bounds("trigger-pulse-1").is_some());
+
+        window
+            .update(app, |_, _, cx| {
+                cx.set_reduce_motion(true);
+            })
+            .expect("set reduce motion");
+        view.run_until_parked_with_frame();
+        assert!(view.debug_bounds("trigger-pulse-1").is_none());
     }
 }

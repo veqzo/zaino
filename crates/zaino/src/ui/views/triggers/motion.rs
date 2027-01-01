@@ -7,6 +7,7 @@ use gpui::{Context, Window};
 use super::TriggersPage;
 
 pub(super) const DETAILS_DURATION: Duration = Duration::from_millis(220);
+pub(super) const ROW_FADE_DURATION: Duration = Duration::from_millis(120);
 pub(super) const COUNTDOWN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Returns an eased 0..=1 progress for an enter/reveal transition, jumping to 1.0 under Reduce motion.
@@ -55,4 +56,28 @@ pub(super) fn ensure_countdown_timer(
 /// Returns whether transitions should animate in the current window.
 pub(super) fn should_animate(window: &Window, cx: &Context<TriggersPage>) -> bool {
     !cx.reduce_motion() && window.is_window_active() && window.is_visible()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eased_progress_animates_and_honors_reduce_motion() {
+        let start = Instant::now();
+        let mid = start + Duration::from_millis(110);
+        let end = start + DETAILS_DURATION;
+
+        let (p_mid, active_mid) = eased_progress(Some(start), mid, DETAILS_DURATION, true);
+        assert!(active_mid);
+        assert!(p_mid > 0.0 && p_mid < 1.0);
+
+        let (p_end, active_end) = eased_progress(Some(start), end, DETAILS_DURATION, true);
+        assert!(!active_end);
+        assert!((p_end - 1.0).abs() < f32::EPSILON);
+
+        let (p_reduced, active_reduced) = eased_progress(Some(start), mid, DETAILS_DURATION, false);
+        assert!(!active_reduced);
+        assert!((p_reduced - 1.0).abs() < f32::EPSILON);
+    }
 }

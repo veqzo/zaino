@@ -120,6 +120,31 @@ impl WorkspaceManager {
         Ok(())
     }
 
+    fn ensure_no_nested_workspace(&self, id: &str, path: &Path) -> Result<()> {
+        let staged = path.with_file_name(super::REMOVING_DIR);
+        let removing = self.removal_started(id)? && !is_missing(&staged);
+        for workspace in self.list()? {
+            if workspace.id == id {
+                continue;
+            }
+            let registered = Path::new(&workspace.path);
+            let inside = |candidate: &Path| {
+                candidate.ancestors().any(|ancestor| {
+                    super::is_same_folder(ancestor, path)
+                        || (removing && super::is_same_folder(ancestor, &staged))
+                })
+            };
+            if inside(registered) || dunce::canonicalize(registered).is_ok_and(|p| inside(&p)) {
+                bail!(
+                    "Cannot archive because it contains Workspace {} ({}); nothing was deleted",
+                    workspace.name,
+                    workspace.path
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_archive(
         &self,
         programs: &ProgramTable,
@@ -127,6 +152,7 @@ impl WorkspaceManager {
         force: bool,
     ) -> Result<()> {
         let (path, common) = self.managed_worktree(id)?;
+        self.ensure_no_nested_workspace(id, &path)?;
         self.restore_interrupted_removal(programs, id, &path, &common)?;
         if !path.try_exists()? {
             ensure!(is_missing(&path), "managed worktree path has changed");

@@ -165,10 +165,14 @@ impl SessionManager {
     }
 
     async fn forward_next_result(self: &Arc<Self>, entry: &super::SessionEntry) {
-        let (parent, session_id, turn, message) = {
+        let (parent, session_id, turn, message, run) = {
             let mut guard = entry.record.lock().await;
-            let Some(seq) = guard.pending_results.front().copied() else {
+            let Some(receipt) = guard.pending_results.front().cloned() else {
                 return;
+            };
+            let (seq, run) = match receipt {
+                super::PendingResult::Interactive(seq) => (seq, None),
+                super::PendingResult::Unattended { seq, run } => (seq, Some(run)),
             };
             let Some(parent) = guard.parent_id.clone() else {
                 return;
@@ -190,6 +194,7 @@ impl SessionManager {
                 guard.dto.id.clone(),
                 seq,
                 child_result(&guard.dto.id, seq, &text),
+                run,
             )
         };
         // A restart may fall between recording the parent's message
@@ -224,11 +229,24 @@ impl SessionManager {
         };
         if !delivered {
             match self
-                .submit(&parent, message, PromptSource::Child { session_id, turn })
+                .submit(
+                    &parent,
+                    message,
+                    PromptSource::Child {
+                        session_id,
+                        turn,
+                        run,
+                    },
+                )
                 .await
             {
                 // A terminal refusal retires the pending turn just like delivery.
-                Ok(_) | Err(SessionError::Archived { .. } | SessionError::ReadOnly { .. }) => {}
+                Ok(_)
+                | Err(
+                    SessionError::Archived { .. }
+                    | SessionError::ReadOnly { .. }
+                    | SessionError::UnattendedRefused(_),
+                ) => {}
                 Err(SessionError::Busy { .. }) => return,
                 Err(_) => {
                     tracing::warn!(%parent,"cannot deliver Session result");
@@ -382,6 +400,7 @@ impl SessionManager {
         authorization: &str,
     ) -> Option<(
         SessionDto,
+        Option<super::Run>,
         Arc<tokio::sync::Semaphore>,
         tokio_util::sync::CancellationToken,
     )> {
@@ -400,6 +419,10 @@ impl SessionManager {
             {
                 return Some((
                     record.dto.clone(),
+                    record
+                        .unattended
+                        .as_ref()
+                        .map(|context| context.run.clone()),
                     entry.calls.clone(),
                     entry.cancel.clone(),
                 ));

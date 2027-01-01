@@ -23,19 +23,21 @@ pub(crate) mod store;
 mod tests;
 pub(crate) mod ticket_cache;
 mod turns;
+mod unattended;
+pub(crate) use unattended::Run;
+use unattended::{PendingResult, Unattended};
 pub(crate) mod upload;
 mod wire;
 
 use crate::notify::Notifier;
 use crate::paths::DaemonPaths;
 use crate::workspace::{WorkspaceError, WorkspaceManager};
-use acp::{AcpClient, AcpError, AcpIncoming, AcpReply, SelectionKind};
+use acp::{AcpClient, AcpError, AcpIncoming, SelectionKind};
 use adapter::{HarnessRegistry, SessionHarnessAdapter};
 use config::PreparedLaunch;
 use credential_relay::{CredentialRelay, RELAY_RETRY};
-use permissions::PendingPermissions;
+use permissions::{PendingPermissions, PermissionRequest};
 use selections::clear_live_selections;
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,6 +70,9 @@ pub(crate) enum SessionError {
     /// Workspace lookup failed.
     #[error("{0}")]
     Workspace(#[from] WorkspaceError),
+    /// Unattended execution cannot safely proceed.
+    #[error("unattended approval refused")]
+    UnattendedRefused(zaino_protocol::DenialReason),
     /// Requested Harness is not registered.
     #[error("unknown harness `{harness}`")]
     UnknownHarness {
@@ -168,18 +173,6 @@ pub(crate) enum SessionError {
     },
 }
 
-struct PermissionRequest {
-    request_id: String,
-    reply: AcpReply,
-    params: Value,
-}
-
-impl PermissionRequest {
-    fn cancel(self) -> Result<(), AcpError> {
-        self.reply.cancel()
-    }
-}
-
 #[derive(Default)]
 struct ActiveTurn {
     id: u64,
@@ -214,7 +207,8 @@ struct SessionRecord {
     login_mode: zaino_harness::LoginMode,
     orchestration: bool,
     parent_id: Option<String>,
-    pending_results: std::collections::VecDeque<u64>,
+    pending_results: std::collections::VecDeque<PendingResult>,
+    unattended: Option<Unattended>,
     dto: SessionDto,
     cwd: PathBuf,
     agent_session_id: Option<String>,
@@ -344,6 +338,9 @@ pub(crate) struct SessionManager {
     github_enabled: tokio::sync::watch::Sender<bool>,
     ticket_requests: Mutex<ticket_cache::Requests>,
     ticket_bindings_changed: tokio::sync::Notify,
+    pub(crate) denials: std::sync::OnceLock<
+        tokio::sync::mpsc::UnboundedSender<(Run, zaino_protocol::DenialReason)>,
+    >,
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
     perm_epoch: String,
@@ -391,6 +388,7 @@ impl SessionManager {
             ),
             ticket_requests: Mutex::default(),
             ticket_bindings_changed: tokio::sync::Notify::new(),
+            denials: std::sync::OnceLock::new(),
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(1),
             perm_epoch,
@@ -704,7 +702,8 @@ fn set_state(
         }
         _ => None,
     };
-    if record.dto.state != state
+    if !record.unattended.as_ref().is_some_and(|run| run.denied)
+        && record.dto.state != state
         && let Some(kind) = attention
     {
         let notice = SessionAttention {

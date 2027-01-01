@@ -154,7 +154,7 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
         Some("tools/call") if is_display && (id.is_string() || id.is_number()) => {
-            let Some((caller, _calls, _session_cancel)) = live else {
+            let Some((caller, _, _calls, _session_cancel)) = live else {
                 return empty(StatusCode::UNAUTHORIZED);
             };
             match super::display::execute(state, &caller, &input["params"], &auth).await {
@@ -165,7 +165,7 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             }
         }
         Some("tools/call") if id.is_string() || id.is_number() => {
-            let Some((caller, calls, session_cancel)) = live else {
+            let Some((caller, run, calls, session_cancel)) = live else {
                 return empty(StatusCode::UNAUTHORIZED);
             };
             match execute(
@@ -173,6 +173,7 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
                 &caller,
                 &input["params"],
                 &auth,
+                run,
                 &calls,
                 &session_cancel,
             )
@@ -353,6 +354,7 @@ async fn execute(
     caller: &zaino_protocol::SessionDto,
     params: &Value,
     auth: &str,
+    run: Option<crate::session::Run>,
     calls: &tokio::sync::Semaphore,
     session_cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Value, String> {
@@ -410,6 +412,7 @@ async fn execute(
                     },
                     Some(caller.id.clone()),
                     Some(slot),
+                    run.clone(),
                     // An MCP call has no cancel. The ACP limits bound the start.
                     &crate::session::StartSignals::default(),
                 )
@@ -419,7 +422,7 @@ async fn execute(
                 )?;
             let session = state
                 .sessions
-                .agent_prompt(&created.id, text.to_owned())
+                .agent_prompt(&created.id, text.to_owned(), run)
                 .await
                 .map_err(|_| "Session created but prompt failed")?;
             Ok(json!(session))
@@ -440,7 +443,7 @@ async fn execute(
                 .ok_or("Missing prompt")?;
             state
                 .sessions
-                .agent_prompt(id, text.to_owned())
+                .agent_prompt(id, text.to_owned(), run)
                 .await
                 .map(|dto| json!(dto))
                 .map_err(|_| "Cannot prompt Session")

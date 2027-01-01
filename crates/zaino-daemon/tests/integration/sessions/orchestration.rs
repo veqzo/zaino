@@ -37,6 +37,13 @@ async fn lead() -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> 
 async fn lead_with_args(
     extra_args: &[&str],
 ) -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
+    lead_with_clock(extra_args, None).await
+}
+
+async fn lead_with_clock(
+    extra_args: &[&str],
+    clock: Option<tokio::sync::watch::Receiver<i64>>,
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
     let mut args = vec!["--record-launch", "launch-record.json"];
     args.extend_from_slice(extra_args);
     let (daemon, _, mut params) =
@@ -47,7 +54,10 @@ async fn lead_with_args(
         settings,
         source.replace("args = [", "args = ['--scenario', 'orchestration', "),
     )?;
-    let daemon = daemon.restart().await?;
+    daemon.handle.shutdown().await;
+    let daemon =
+        SessionTestHarness::start_with_options(daemon.tmp, false, None, None, None, None, clock)
+            .await?;
     let mut ws = daemon.connect().await?;
     initialize_v3(&mut ws, 1).await?;
     let home = daemon.tmp.path();
@@ -467,6 +477,105 @@ async fn child(
         json!({"role":"build","prompt":"first"}),
     )
     .await
+}
+
+struct ScriptedLead;
+impl zaino_daemon::SessionHarnessAdapter for ScriptedLead {
+    fn check_login(&self, _: &DaemonPaths) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn id(&self) -> &'static str {
+        "agy"
+    }
+    fn config_harness(&self) -> Option<zaino_harness::Harness> {
+        Some(zaino_harness::Harness::Agy)
+    }
+    fn unattended_mode(&self) -> Option<&'static str> {
+        Some("default")
+    }
+    fn launch_spec(&self, _: &Path) -> zaino_harness::AcpLaunchSpec {
+        zaino_harness::Harness::Agy.acp_launch_spec()
+    }
+}
+
+#[tokio::test]
+async fn unattended_mcp_child_denies_permission() -> anyhow::Result<()> {
+    use zaino_protocol::heartbeat::*;
+    let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
+    let schedule = |at| json!({"session_id":parent["id"], "prompt":"wait for child", "trigger":{"at":at},"max_runs":1});
+    let refused = send_rpc(
+        &mut ws,
+        10,
+        METHOD_HEARTBEAT_CREATE,
+        Some(schedule(1_800_000_001)),
+    )
+    .await?;
+    clock.send(1_800_000_001)?;
+    wait_for_event(&mut ws, |e| {
+        e["event"]["update"]["message"] == "Harness cannot guarantee unattended approvals"
+    })
+    .await?;
+    let history = send_rpc(
+        &mut ws,
+        11,
+        METHOD_HEARTBEAT_HISTORY,
+        Some(json!({"id":refused["result"]["id"]})),
+    )
+    .await?;
+    assert_eq!(history["result"][0]["reason"], "unsafe_harness");
+    let replay = send_rpc(
+        &mut ws,
+        12,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    assert!(
+        !replay["result"]["events"]
+            .as_array()
+            .context("events")?
+            .iter()
+            .any(|e| e["event"]["kind"] == "prompt_submitted")
+    );
+    daemon.handle.register_test_harness(Arc::new(ScriptedLead));
+    let created = send_rpc(
+        &mut ws,
+        13,
+        METHOD_HEARTBEAT_CREATE,
+        Some(schedule(1_800_000_002)),
+    )
+    .await?;
+    clock.send(1_800_000_002)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    let session = child(&daemon, &mut ws, &server).await?;
+    idle(&server, &session["id"]).await?;
+    let mut observer = daemon.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    call(
+        &server,
+        "send_prompt",
+        json!({"session_id":session["id"],"prompt":"ask unattended"}),
+    )
+    .await?;
+    assert_eq!(
+        collect_until_state(&mut observer, "idle").await?,
+        [json!("error")]
+    );
+    let history = send_rpc(
+        &mut ws,
+        14,
+        METHOD_HEARTBEAT_HISTORY,
+        Some(json!({"id":created["result"]["id"]})),
+    )
+    .await?;
+    assert_eq!(
+        history["result"][0]["reason"],
+        "interactive_permission_required"
+    );
+    daemon.handle.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

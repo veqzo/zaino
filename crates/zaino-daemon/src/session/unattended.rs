@@ -1,0 +1,194 @@
+use super::prompts::PromptSource;
+use super::{SessionError, SessionManager, SessionRecord, warn_session};
+use crate::notify::Notifier;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use zaino_protocol::{
+    AttentionKind, DenialReason, JsonRpcNotification, NOTIFY_SESSION_ATTENTION, SessionAttention,
+    SessionDto,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Run {
+    pub(crate) heartbeat: String,
+    pub(crate) scheduled_at: i64,
+}
+
+// Keep reading pre-automation delivery receipts as bare sequence numbers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum PendingResult {
+    Interactive(u64),
+    Unattended { seq: u64, run: Run },
+}
+
+pub(super) struct Unattended {
+    pub(super) run: Run,
+    pub(super) denied: bool,
+}
+
+impl SessionManager {
+    pub(crate) async fn wake(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        run: Run,
+    ) -> Result<SessionDto, SessionError> {
+        self.submit(session_id, text, PromptSource::Wake(run)).await
+    }
+
+    pub(crate) async fn agent_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        run: Option<Run>,
+    ) -> Result<SessionDto, SessionError> {
+        self.submit(session_id, text, PromptSource::Parent(run))
+            .await
+    }
+
+    pub(super) fn admit_permissions(
+        &self,
+        guard: &mut SessionRecord,
+        run: Option<&Run>,
+    ) -> Result<Option<&'static str>, SessionError> {
+        if run.is_some() && !guard.queue.is_empty() {
+            return Err(SessionError::Busy {
+                id: guard.dto.id.clone(),
+                state: guard.dto.state,
+            });
+        }
+        let mode = if let Some(run) = run {
+            let Some(mode) = self
+                .harnesses
+                .resolve(&guard.dto.harness)
+                .and_then(|a| a.unattended_mode())
+            else {
+                self.report_denial(guard, run, zaino_protocol::DenialReason::UnsafeHarness);
+                return Err(SessionError::UnattendedRefused(
+                    zaino_protocol::DenialReason::UnsafeHarness,
+                ));
+            };
+            Some(mode)
+        } else {
+            None
+        };
+        // Keep the origin until the next admission. ACP can send a permission
+        // request just after the prompt response, when active_turn is gone.
+        guard.unattended = run.cloned().map(|run| Unattended { run, denied: false });
+
+        Ok(mode)
+    }
+
+    pub(super) async fn force_asking_mode(
+        &self,
+        entry: &super::SessionEntry,
+        acp: &super::AcpClient,
+        agent_session_id: &str,
+        mode: Option<&str>,
+    ) -> Result<(), SessionError> {
+        if let Some(mode) = mode
+            && acp.set_turn_mode(agent_session_id, mode).await.is_err()
+        {
+            let mut record = entry.record.lock().await;
+            self.deny(
+                &mut record,
+                zaino_protocol::DenialReason::AskingModeUnavailable,
+            );
+            return Err(SessionError::UnattendedRefused(
+                zaino_protocol::DenialReason::AskingModeUnavailable,
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn deny(&self, record: &mut SessionRecord, reason: DenialReason) {
+        let Some(context) = &mut record.unattended else {
+            return;
+        };
+        if std::mem::replace(&mut context.denied, true) {
+            return;
+        }
+        let run = context.run.clone();
+        self.report_denial(record, &run, reason);
+    }
+
+    pub(super) async fn check_child_permissions(
+        &self,
+        parent: Option<&str>,
+        run: Option<&Run>,
+        adapter: &dyn super::SessionHarnessAdapter,
+    ) -> Result<(), super::SessionError> {
+        if let (Some(run), Some(parent)) = (run, parent)
+            && adapter.unattended_mode().is_none()
+        {
+            let entry = self.lookup(parent).await?;
+            let mut record = entry.record.lock().await;
+            self.report_denial(&mut record, run, DenialReason::UnsafeHarness);
+            return Err(super::SessionError::UnattendedRefused(
+                DenialReason::UnsafeHarness,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn report_denial(
+        &self,
+        record: &mut SessionRecord,
+        run: &Run,
+        reason: DenialReason,
+    ) {
+        if let Some(tx) = self.denials.get()
+            && tx.send((run.clone(), reason)).is_err()
+        {
+            tracing::error!("Heartbeat engine unavailable for denial");
+        }
+        notify(record, &self.notifications, reason);
+    }
+}
+
+pub(super) async fn restore_mode(
+    entry: &super::SessionEntry,
+    acp: &super::AcpClient,
+    agent_session_id: &str,
+    restore_mode: Option<String>,
+    notifications: &Notifier,
+) {
+    if let Some(previous) = restore_mode
+        && acp
+            .set_turn_mode(agent_session_id, &previous)
+            .await
+            .is_err()
+    {
+        let mut record = entry.record.lock().await;
+        warn_session(
+            &mut record,
+            notifications,
+            "Could not restore the Session mode after unattended execution",
+        );
+    }
+}
+
+fn notify(record: &mut SessionRecord, notifications: &Notifier, reason: DenialReason) {
+    let notice = SessionAttention {
+        session_id: record.dto.id.clone(),
+        seq: record.dto.latest_seq + 1,
+        kind: AttentionKind::Error,
+    };
+    record.writes.outbox.push(JsonRpcNotification::new(
+        NOTIFY_SESSION_ATTENTION,
+        serde_json::json!(notice),
+    ));
+    warn_session(
+        record,
+        notifications,
+        match reason {
+            DenialReason::UnsafeHarness => "Harness cannot guarantee unattended approvals",
+            DenialReason::AskingModeUnavailable => "Harness refused asking mode",
+            DenialReason::InteractivePermissionRequired => {
+                "Unattended turn denied interactive permission"
+            }
+        },
+    );
+}

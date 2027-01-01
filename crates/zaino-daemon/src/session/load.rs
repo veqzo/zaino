@@ -143,6 +143,7 @@ pub(super) fn load_persisted_sessions(
             login_mode: meta.login_mode,
             orchestration: meta.orchestration,
             parent_id: meta.parent_id,
+            unattended: None,
             pending_results: meta.pending_results,
             observed: meta.observed,
             dto: meta.dto,

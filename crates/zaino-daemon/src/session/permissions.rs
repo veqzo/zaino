@@ -1,9 +1,7 @@
 use super::MAX_HARNESS_ID_BYTES;
 use super::acp::{AcpError, AcpReply};
 
-use super::{
-    PermissionRequest, SessionError, SessionManager, SessionRecord, record_and_emit, set_state,
-};
+use super::{SessionError, SessionManager, SessionRecord, record_and_emit, set_state};
 use crate::notify::Notifier;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -11,6 +9,18 @@ use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionDto, SessionEventKind, SessionPermissionParams,
     SessionStateKind,
 };
+
+pub(super) struct PermissionRequest {
+    pub(super) request_id: String,
+    pub(super) reply: AcpReply,
+    pub(super) params: Value,
+}
+
+impl PermissionRequest {
+    pub(super) fn cancel(self) -> Result<(), AcpError> {
+        self.reply.cancel()
+    }
+}
 
 #[must_use = "answer or cancel the pending permission request"]
 pub(super) struct PendingPermission {

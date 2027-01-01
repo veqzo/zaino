@@ -277,6 +277,14 @@ impl SessionManager {
                 cancel_permission_logged(reply, "failed to cancel permission for stopped Harness");
                 continue;
             }
+            if guard.unattended.is_some() {
+                self.deny(
+                    &mut guard,
+                    zaino_protocol::DenialReason::InteractivePermissionRequired,
+                );
+                cancel_permission_logged(reply, "failed to deny unattended permission");
+                continue;
+            }
             if guard
                 .active_turn
                 .as_ref()

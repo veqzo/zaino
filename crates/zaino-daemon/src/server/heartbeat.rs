@@ -83,12 +83,13 @@ impl Entry {
         Ok(())
     }
 
-    fn finish(&mut self, outcome: RunOutcome) {
+    fn finish(&mut self, outcome: RunOutcome, reason: Option<zaino_protocol::DenialReason>) {
         if let Some(run) = self.history.last_mut() {
             run.outcome = outcome;
+            run.reason = reason;
         }
         let item = &mut self.item;
-        if !matches!(outcome, RunOutcome::Submitted) {
+        if !matches!(outcome, RunOutcome::Submitted | RunOutcome::Refused) {
             item.runs -= 1;
         }
         let reason = match outcome {
@@ -241,24 +242,37 @@ impl<C: Clock> Engine<C> {
             entry.history.push(HeartbeatRun {
                 scheduled_at,
                 outcome: RunOutcome::Pending,
+                reason: None,
             });
         }
         // Reserve the tick and its cap slot before crossing the ACP boundary.
         self.registry.save(self.path.clone()).await?;
         if active {
             let config = &self.registry.entries[index].item.config;
+            let mut reason = None;
             let outcome = match self
                 .sessions
-                .wake(&config.session_id, config.prompt.clone())
+                .wake(
+                    &config.session_id,
+                    config.prompt.clone(),
+                    crate::session::Run {
+                        heartbeat: self.registry.entries[index].item.id.clone(),
+                        scheduled_at,
+                    },
+                )
                 .await
             {
                 Ok(_) => RunOutcome::Submitted,
+                Err(SessionError::UnattendedRefused(denial)) => {
+                    reason = Some(denial);
+                    RunOutcome::Refused
+                }
                 Err(SessionError::Busy { .. }) => RunOutcome::SkippedBusy,
                 Err(SessionError::NotFound { .. }) => RunOutcome::Missing,
                 Err(SessionError::Archived { .. }) => RunOutcome::Archived,
                 Err(_) => RunOutcome::Failed,
             };
-            self.registry.entries[index].finish(outcome);
+            self.registry.entries[index].finish(outcome, reason);
             self.registry.save(self.path.clone()).await?;
         }
         Ok(())
@@ -267,6 +281,7 @@ impl<C: Clock> Engine<C> {
     async fn run(
         mut self,
         mut rx: mpsc::Receiver<Request>,
+        mut denials: mpsc::UnboundedReceiver<(crate::session::Run, zaino_protocol::DenialReason)>,
         shutdown: CancellationToken,
     ) -> anyhow::Result<()> {
         while !shutdown.is_cancelled() {
@@ -286,6 +301,16 @@ impl<C: Clock> Engine<C> {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
+                Some((run, reason)) = denials.recv() => {
+                    if let Some(item) = self.registry.entries.iter_mut().find(|e| e.item.id == run.heartbeat)
+                        && let Some(attempt) = item.history.iter_mut().rev().find(|r| r.scheduled_at == run.scheduled_at)
+                        && attempt.reason.is_none()
+                    {
+                        attempt.reason = Some(reason);
+                        attempt.outcome = RunOutcome::Refused;
+                        self.registry.save(self.path.clone()).await?;
+                    }
+                }
                 () = self.clock.wait(next.map(|(at, _)| at)) => {},
                 request = rx.recv() => {
                     let Some(request) = request else { break };
@@ -327,6 +352,11 @@ pub(super) async fn start(
     if !registry.entries.is_empty() {
         registry.save(path.clone()).await?;
     }
+    let (sender, denials) = mpsc::unbounded_channel();
+    anyhow::ensure!(
+        sessions.denials.set(sender).is_ok(),
+        "Heartbeat engine already started"
+    );
     let engine = Engine {
         clock,
         path,
@@ -335,7 +365,7 @@ pub(super) async fn start(
     };
     let (tx, rx) = mpsc::channel(32);
     let task = tokio::spawn(async move {
-        if let Err(error) = engine.run(rx, shutdown).await {
+        if let Err(error) = engine.run(rx, denials, shutdown).await {
             tracing::error!(%error,"Heartbeat engine stopped");
         }
     });

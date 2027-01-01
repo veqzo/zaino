@@ -463,7 +463,9 @@ fn serve(args: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn std::error::Er
             "initialize" => agent.initialize(id, &msg)?,
             "session/new" => agent.new_session(id, method, params)?,
             "session/set_model" | "session/set_mode"
-                if agent.scenario == "model_mode"
+                if method == "session/set_mode"
+                    && params.is_some_and(|p| p["modeId"] == "default")
+                    || agent.scenario == "model_mode"
                     || agent.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) =>
             {
                 agent.set_selection(id, method, params)?
@@ -1041,6 +1043,7 @@ impl Agent<'_> {
                 }
                 "cancelled"
             }
+            "orchestration" if prompt_text == "ask unattended" => self.permission_choice()?,
             "permission_allow_deny" => self.permission_choice()?,
             "permission_answer" => self.permission_answer()?,
             "permission_after_cancel" => self.permission_after_cancel()?,

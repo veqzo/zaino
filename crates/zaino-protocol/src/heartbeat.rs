@@ -67,6 +67,21 @@ pub struct HeartbeatRun {
     pub scheduled_at: i64,
     /// Result of prompt admission.
     pub outcome: RunOutcome,
+    /// Why an unattended action could not proceed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DenialReason>,
+}
+
+/// Fail-closed unattended permission decisions.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenialReason {
+    /// Native approvals can bypass the Daemon.
+    UnsafeHarness,
+    /// The Harness did not accept asking mode.
+    AskingModeUnavailable,
+    /// A tool requested interactive approval.
+    InteractivePermissionRequired,
 }
 
 /// Delivery status.
@@ -77,6 +92,8 @@ pub enum RunOutcome {
     Pending,
     /// Accepted by the Session.
     Submitted,
+    /// A turn or an action required an unavailable approval.
+    Refused,
     /// Session was busy.
     SkippedBusy,
     /// Session no longer exists.

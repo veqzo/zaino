@@ -696,7 +696,7 @@ impl Render for TriggersPage {
                 animate,
             );
             if active {
-                window.request_animation_frame();
+                crate::ui::next_motion_frame(window);
             }
             let hb = rows::collect_heartbeat_items(&self.model, now_secs);
             let sc = rows::collect_schedule_items(&self.model, now_secs);

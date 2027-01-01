@@ -39,12 +39,17 @@ impl SessionManager {
         config: ScheduleCreate,
         run: Run,
         cancel: CancellationToken,
-    ) -> (RunOutcome, Option<DenialReason>, Option<ScheduleResult>) {
+    ) -> (
+        RunOutcome,
+        Option<DenialReason>,
+        Option<ScheduleResult>,
+        bool,
+    ) {
         if cancel.is_cancelled() {
-            return (RunOutcome::Failed, None, None);
+            return (RunOutcome::Failed, None, None, true);
         }
         let Some(harness) = self.schedule_harness(&config).await else {
-            return (RunOutcome::Failed, None, None);
+            return (RunOutcome::Failed, None, None, false);
         };
         if self
             .harnesses
@@ -52,7 +57,12 @@ impl SessionManager {
             .and_then(|a| a.unattended_mode())
             .is_none()
         {
-            return (RunOutcome::Refused, Some(DenialReason::UnsafeHarness), None);
+            return (
+                RunOutcome::Refused,
+                Some(DenialReason::UnsafeHarness),
+                None,
+                false,
+            );
         }
         let branch = format!("schedule-{}-{}", run.heartbeat, run.scheduled_at);
         let paths = self.paths.clone();
@@ -73,7 +83,7 @@ impl SessionManager {
         })
         .await;
         let Ok(Ok(workspace)) = created else {
-            return (RunOutcome::Failed, None, None);
+            return (RunOutcome::Failed, None, None, cancel.is_cancelled());
         };
         self.notifications.lists_changed();
         if cancel.is_cancelled() {
@@ -140,13 +150,19 @@ impl SessionManager {
         session_id: Option<String>,
         result: Result<zaino_protocol::SessionDto, SessionError>,
         cancel: &CancellationToken,
-    ) -> (RunOutcome, Option<DenialReason>, Option<ScheduleResult>) {
+    ) -> (
+        RunOutcome,
+        Option<DenialReason>,
+        Option<ScheduleResult>,
+        bool,
+    ) {
         let (mut outcome, mut reason) = match result {
             Ok(_) => (RunOutcome::Submitted, None),
             Err(SessionError::UnattendedRefused(reason)) => (RunOutcome::Refused, Some(reason)),
             Err(_) => (RunOutcome::Failed, None),
         };
         let mut events = self.notifications.subscribe();
+        let was_cancelled;
         let archive = loop {
             let workspace_guard = self.workspaces.lifecycle.write().await;
             let tree_guard = self.tree.lock().await;
@@ -194,6 +210,7 @@ impl SessionManager {
                     reason = Some(DenialReason::InteractivePermissionRequired);
                 }
             }
+            was_cancelled = cancelled;
             break self
                 .decide_archive(
                     source,
@@ -215,6 +232,7 @@ impl SessionManager {
                 session_id,
                 archive: archive.into(),
             }),
+            was_cancelled,
         )
     }
 

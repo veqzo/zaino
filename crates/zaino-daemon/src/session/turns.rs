@@ -25,6 +25,34 @@ fn cancel_permission_logged(reply: AcpReply, message: &str) {
     }
 }
 
+pub(super) async fn await_prompt<T>(
+    prompt: impl Future<Output = T>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    manager: &std::sync::Weak<SessionManager>,
+    entry: &Arc<SessionEntry>,
+    turn_id: u64,
+) -> (T, bool) {
+    tokio::pin!(prompt);
+    let mut cancelled = false;
+    let result = if let Some(cancel) = cancel {
+        // Poll the prompt first so cancellation cannot precede session/prompt.
+        tokio::select! {
+            biased;
+            result = &mut prompt => result,
+            () = cancel.cancelled() => {
+                if let Some(manager) = manager.upgrade() {
+                    cancelled = manager.cancel_turn(entry, turn_id).await;
+                }
+                prompt.await
+            }
+        }
+    } else {
+        prompt.await
+    };
+
+    (result, cancelled)
+}
+
 impl SessionManager {
     /// Answers open permission requests with `cancelled`, then sends `session/cancel`.
     ///
@@ -39,6 +67,18 @@ impl SessionManager {
         let mut guard = entry.record.lock().await;
         guard.queue.clear();
         self.cancel_active(&entry, &mut guard, session_id)
+    }
+
+    async fn cancel_turn(self: &Arc<Self>, entry: &Arc<SessionEntry>, turn_id: u64) -> bool {
+        let mut guard = entry.record.lock().await;
+        if guard.active_turn.as_ref().map(|turn| turn.id) != Some(turn_id) {
+            return false;
+        }
+        let id = guard.dto.id.clone();
+        if let Err(error) = self.cancel_active(entry, &mut guard, &id) {
+            tracing::warn!(?error, "Could not cancel trigger turn");
+        }
+        true
     }
 
     pub(super) fn cancel_active(

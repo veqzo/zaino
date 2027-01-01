@@ -536,3 +536,56 @@ async fn wrong_mode_refuses_prompt_or_cancels_active_turn() -> anyhow::Result<()
 
 #[cfg(unix)]
 mod pr_watch;
+
+#[tokio::test]
+async fn heartbeat_delete_cancels_owned_turn_not_user_turn() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("hold_open").await?;
+    let mut observer = h.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let id = create(&mut ws, &session, json!({"cron":"* * * * *"}), 2).await?;
+    clock.send(START + 60)?;
+    wait_for_event(&mut observer, |e| e["event"]["text"] == "holding open").await?;
+    rpc(&mut ws, METHOD_HEARTBEAT_DELETE, id).await?;
+    wait_for_event(&mut observer, |e| e["event"]["state"] == "idle").await?;
+    rpc(
+        &mut ws,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id":session,"text":"user follow-up"}),
+    )
+    .await?;
+    let (user_turn, _) =
+        wait_for_event(&mut observer, |e| e["event"]["text"] == "holding open").await?;
+    assert_eq!(user_turn["session_id"], session);
+    let current = rpc(&mut ws, METHOD_SESSION_GET, json!({"session_id":session})).await?;
+    assert_eq!(current["session"]["state"], "running");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn heartbeat_timeout_cancels_running_turn_without_killing_session() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("hold_open").await?;
+    let mut observer = h.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let id = create(&mut ws, &session, json!({"at":START+60}), 1).await?;
+    clock.send(START + 60)?;
+    wait_for_event(&mut observer, |e| e["event"]["text"] == "holding open").await?;
+    let pending = rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id.clone()).await?;
+    assert_eq!(pending[0]["outcome"], "pending", "{pending}");
+    clock.send(START + 60 + 2 * 60 * 60)?;
+    let history = completed_history(&mut ws, id).await?;
+    assert_eq!(history[0]["outcome"], "failed", "{history}");
+    assert_eq!(history[0]["cancelled_reason"], "timeout", "{history}");
+    wait_for_event(&mut observer, |e| e["event"]["state"] == "idle").await?;
+    let list = rpc(&mut ws, METHOD_HEARTBEAT_LIST, json!({})).await?;
+    assert_eq!(list[0]["runs"], 1);
+    rpc(
+        &mut ws,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id":session,"text":"still alive"}),
+    )
+    .await?;
+    wait_for_event(&mut observer, |e| e["event"]["text"] == "holding open").await?;
+    h.handle.shutdown().await;
+    Ok(())
+}

@@ -447,6 +447,18 @@ impl SessionManager {
         text: String,
         source: PromptSource,
     ) -> Result<SessionDto, SessionError> {
+        self.submit_inner(session_id, text, source, None)
+            .await
+            .map(|(dto, _)| dto)
+    }
+
+    pub(super) async fn submit_inner(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        source: PromptSource,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<(SessionDto, Option<tokio::task::JoinHandle<bool>>), SessionError> {
         let entry = self.lookup(session_id).await?;
         let prompt_id = source.prompt_id();
         // A damaged log or a missing folder refuses the prompt before a Harness starts.
@@ -456,7 +468,7 @@ impl SessionManager {
             if let Some(id) = prompt_id
                 && guard.history.seen_prompt_id(id)
             {
-                return Ok(guard.dto.clone());
+                return Ok((guard.dto.clone(), None));
             }
             guard.dto.workspace_id.clone()
         };
@@ -480,7 +492,7 @@ impl SessionManager {
             if let Some(id) = prompt_id
                 && guard.history.seen_prompt_id(id)
             {
-                return Ok(guard.dto.clone());
+                return Ok((guard.dto.clone(), None));
             }
             check_admission(&guard.dto, session_id)?;
             check_queue(&guard, &source, session_id)?;
@@ -524,20 +536,22 @@ impl SessionManager {
         let entry_bg = Arc::clone(&entry);
         let manager = Arc::downgrade(self);
         let usage = self.usage.clone();
-        tokio::spawn(async move {
-            let result = acp
-                .prompt(&agent_session_id, &text, &paths, attachment)
-                .await;
+        let task = tokio::spawn(async move {
+            let prompt = acp.prompt(&agent_session_id, &text, &paths, attachment);
+            let (result, cancelled) =
+                super::turns::await_prompt(prompt, cancel, &manager, &entry_bg, turn_id).await;
 
             PromptCompletion { turn_id, forward }
                 .publish(result, &entry_bg, &notifications, &usage, &result_ready)
                 .await;
+
             if let Some(manager) = manager.upgrade() {
                 manager.drain_queue(entry_bg);
             }
+            cancelled
         });
 
-        Ok(dto_snapshot)
+        Ok((dto_snapshot, Some(task)))
     }
 
     pub(super) fn fail_queued_prompt(&self, record: &mut super::SessionRecord) {

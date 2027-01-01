@@ -699,7 +699,7 @@ pub(crate) fn escape_hidden_chars(input: &str) -> String {
             )
         {
             use std::fmt::Write as _;
-            let _ = write!(out, "\\u{{{:X}}}", ch as u32);
+            write!(out, "\\u{{{:X}}}", ch as u32).unwrap_or_default();
         } else {
             out.push(ch);
         }

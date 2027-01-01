@@ -48,6 +48,7 @@ pub(super) fn render_create_form(
     form: &CreateTriggerForm,
     focus: &TriggersFocus,
     fonts: &FontFamilies,
+    submit_primary: bool,
     window: &mut Window,
     cx: &mut Context<TriggersPage>,
 ) -> Div {
@@ -59,13 +60,9 @@ pub(super) fn render_create_form(
         ]
         .into_iter()
         .map(|kind| {
-            button(
+            selected_pill(
                 SharedString::from(format!("trigger-create-kind-{kind:?}")),
-                if form.kind == kind {
-                    Button::Primary
-                } else {
-                    Button::Bordered
-                },
+                form.kind == kind,
                 !form.submitting,
                 window,
                 cx,
@@ -170,11 +167,17 @@ pub(super) fn render_create_form(
         card = card.child(error_line(error.clone()));
     }
 
-    card.child(render_form_actions(form.submitting, window, cx))
+    card.child(render_form_actions(
+        form.submitting,
+        submit_primary,
+        window,
+        cx,
+    ))
 }
 
 fn render_form_actions(
     submitting: bool,
+    submit_primary: bool,
     window: &mut Window,
     cx: &mut Context<TriggersPage>,
 ) -> Div {
@@ -197,7 +200,11 @@ fn render_form_actions(
         .child(
             button(
                 ("trigger-create-submit", 0usize),
-                Button::Primary,
+                if submit_primary {
+                    Button::Primary
+                } else {
+                    Button::Bordered
+                },
                 !submitting,
                 window,
                 cx,
@@ -257,13 +264,9 @@ fn rule_fields(
             .items_center()
             .gap(unit(6.0))
             .children(TriggerRuleMode::ALL.into_iter().map(|mode| {
-                button(
+                selected_pill(
                     SharedString::from(format!("trigger-rule-mode-{mode:?}")),
-                    if form.rule_mode == mode {
-                        Button::Primary
-                    } else {
-                        Button::Bordered
-                    },
+                    form.rule_mode == mode,
                     !form.submitting,
                     window,
                     cx,
@@ -290,6 +293,23 @@ fn rule_fields(
         )));
     }
     group
+}
+
+fn selected_pill(
+    id: SharedString,
+    selected: bool,
+    enabled: bool,
+    window: &mut Window,
+    cx: &mut Context<TriggersPage>,
+) -> gpui::Stateful<Div> {
+    let pill = button(id, Button::Bordered, enabled, window, cx);
+    if selected {
+        pill.bg(colors::ACCENT_PILL_BG.to_hsla())
+            .border_color(colors::ACCENT_BORDER.to_hsla())
+            .text_color(colors::ACCENT_TEXT.to_hsla())
+    } else {
+        pill
+    }
 }
 
 fn form_field(label: &'static str, field: impl gpui::IntoElement) -> Div {

@@ -9,6 +9,12 @@ impl ZainoShell {
         self.triggers.update(cx, TriggersPage::reload);
     }
 
+    pub(super) fn reload_triggers_if_shown(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.state.route == crate::model::NavRoute::Triggers {
+            self.reload_triggers(cx);
+        }
+    }
+
     pub(super) fn handle_trigger_notification(
         &mut self,
         was_connected: bool,
@@ -16,13 +22,12 @@ impl ZainoShell {
         cx: &mut gpui::Context<Self>,
     ) {
         if was_connected
-            && self.state.route == crate::model::NavRoute::Triggers
             && matches!(
                 notification,
                 crate::daemon_client::DaemonNotification::TriggerCreated(_)
             )
         {
-            self.reload_triggers(cx);
+            self.reload_triggers_if_shown(cx);
         }
     }
 }
@@ -294,6 +299,68 @@ mod tests {
         })
         .expect("confirm delete");
         wait_for(app, window, &rt, |m| m.snapshot.heartbeats.is_empty());
+    }
+
+    #[gpui::test]
+    async fn reconnect_discards_pending_history_and_resets_the_page(app: &mut TestAppContext) {
+        let old = Arc::new(MockDaemonClient::new());
+        sample_triggers(&old);
+        let gate = old.delay_trigger_history();
+        let (window, rt) = open_triggers_shell(app, old).await;
+        wait_for(app, window, &rt, |m| !m.is_empty());
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.toggle_history(TriggerKind::Heartbeat, "1".into(), cx);
+                    page.open_create(TriggerKind::Heartbeat, window, cx);
+                });
+            })
+            .expect("start history request");
+        rt.block_on(tokio::task::yield_now());
+        window
+            .update(app, |shell, _, cx| {
+                shell.set_client(Some(Arc::new(MockDaemonClient::new())), cx);
+                let model = &shell.triggers.read(cx).model;
+                assert!(model.is_empty());
+                assert!(model.expanded.is_none());
+                assert!(model.create_form.is_none());
+                assert!(model.history_loading.is_none());
+                shell.reload_triggers(cx);
+            })
+            .expect("reconnect");
+        gate.notify_one();
+        wait_for(app, window, &rt, |m| !m.loading);
+        window
+            .update(app, |shell, _, cx| {
+                assert!(shell.triggers.read(cx).model.histories.is_empty());
+            })
+            .expect("check late reply");
+    }
+
+    #[gpui::test]
+    async fn reload_refreshes_expanded_history(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, |m| !m.is_empty());
+        let key = TriggerKey::new(TriggerKind::Heartbeat, "1");
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.toggle_history(key.kind, key.id.clone(), cx);
+                });
+            })
+            .expect("expand history");
+        wait_for(app, window, &rt, |m| {
+            m.histories.get(&key).is_some_and(|runs| runs.len() == 1)
+        });
+        mock.set_trigger_history(key.kind, &key.id, vec![]);
+        window
+            .update(app, |shell, _, cx| shell.reload_triggers(cx))
+            .expect("reload");
+        wait_for(app, window, &rt, |m| {
+            m.histories.get(&key).is_some_and(Vec::is_empty)
+        });
     }
 
     #[gpui::test]

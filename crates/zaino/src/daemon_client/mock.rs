@@ -1,6 +1,7 @@
 //! In-memory mock [`DaemonClient`] for headless Client tests.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -183,6 +184,7 @@ struct MockTriggers {
     schedules: Vec<zaino_protocol::Schedule>,
     pr_watches: Vec<zaino_protocol::PrWatch>,
     histories: HashMap<(super::TriggerKind, String), Vec<zaino_protocol::HeartbeatRun>>,
+    history_gate: Option<Arc<tokio::sync::Notify>>,
     create_error: Option<String>,
     list_error: Option<String>,
 }
@@ -239,6 +241,15 @@ impl MockDaemonClient {
         if let Ok(mut guard) = self.triggers.lock() {
             guard.histories.insert((kind, id.to_owned()), history);
         }
+    }
+
+    /// Delays `trigger_history` replies until the returned notifier is woken.
+    pub fn delay_trigger_history(&self) -> Arc<tokio::sync::Notify> {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut guard) = self.triggers.lock() {
+            guard.history_gate = Some(notify.clone());
+        }
+        notify
     }
 
     /// Makes subsequent trigger creation RPCs fail with the given message.
@@ -1912,17 +1923,26 @@ impl DaemonClient for MockDaemonClient {
         id: String,
     ) -> ClientFuture<'_, Vec<zaino_protocol::HeartbeatRun>> {
         Box::pin(async move {
-            let guard = self
-                .triggers
-                .lock()
-                .map_err(|_| DaemonClientError::Transport {
-                    detail: "mock lock poisoned".to_owned(),
-                })?;
-            Ok(guard
-                .histories
-                .get(&(kind, id))
-                .cloned()
-                .unwrap_or_default())
+            let (gate, runs) = {
+                let guard = self
+                    .triggers
+                    .lock()
+                    .map_err(|_| DaemonClientError::Transport {
+                        detail: "mock lock poisoned".to_owned(),
+                    })?;
+                (
+                    guard.history_gate.clone(),
+                    guard
+                        .histories
+                        .get(&(kind, id))
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(runs)
         })
     }
 

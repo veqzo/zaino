@@ -333,7 +333,13 @@ fn render_row(
         TriggerDot::Muted | TriggerDot::None => colors::TEXT_MUTED,
     };
 
+    let time_selector = format!("trigger-time-{}", key.id);
     let mut time_el = div()
+        .id(SharedString::from(format!(
+            "trigger-time-{:?}-{}",
+            key.kind, key.id
+        )))
+        .debug_selector(move || time_selector)
         .flex_shrink_0()
         .text_size(unit(if item.time_is_mono { 11.0 } else { 12.0 }))
         .text_color(colors::TEXT_2.to_hsla())
@@ -341,7 +347,9 @@ fn render_row(
     if item.time_is_mono {
         time_el = time_el.font_family(fonts.mono.clone());
     }
-    let _ = &item.time_tooltip;
+    let time_el = time_el.tooltip(crate::ui::sync_row::sync_tooltip(SharedString::from(
+        item.time_tooltip.clone(),
+    )));
 
     let mut row = div()
         .id(SharedString::from(format!(

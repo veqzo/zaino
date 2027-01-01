@@ -143,7 +143,7 @@ mod tests {
     use crate::model::triggers::{TriggerKey, TriggersViewModel};
     use crate::model::{NavRoute, SidebarItem};
     use crate::ui::shell::ZainoShell;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _, VisualTestContext};
     use std::sync::Arc;
     use tokio::runtime::Runtime;
     use zaino_protocol::{
@@ -1614,6 +1614,29 @@ mod tests {
         assert!(
             row.top() >= gpui::px(0.0) && row.bottom() <= height,
             "{row:?}"
+        );
+    }
+
+
+    #[gpui::test]
+    async fn the_time_of_a_trigger_shows_its_zone_and_cron_text_on_hover(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let mut heartbeats = mock.heartbeat_list().await.expect("heartbeats");
+        heartbeats[0].config.timezone = Some("Europe/Berlin".into());
+        mock.set_heartbeats(heartbeats);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| !m.is_empty());
+
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        let time = view.debug_bounds("trigger-time-1").expect("time");
+        view.simulate_mouse_move(time.center(), None, gpui::Modifiers::default());
+        view.background_executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        view.run_until_parked_with_frame();
+        assert!(
+            view.debug_bounds("tooltip-*/15 * * * * · Europe/Berlin")
+                .is_some()
         );
     }
 }

@@ -142,6 +142,8 @@ pub enum DaemonNotification {
     ScriptOutput(zaino_protocol::ScriptOutputNotification),
     /// A Workspace's file-completion watch entered degraded mode (`complete.paths.degraded`).
     CompletePathsDegraded(CompletePathsDegradedNotification),
+    /// A Heartbeat, Schedule, or PR Watch was created (`trigger.created`).
+    TriggerCreated(zaino_protocol::TriggerCreatedNotification),
     /// The WebSocket transport closed; the Client must enter the offline state.
     ConnectionClosed {
         /// Reason for the close (never contains auth tokens).

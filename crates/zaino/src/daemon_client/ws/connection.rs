@@ -297,6 +297,9 @@ pub(super) fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNot
             decode::<CompletePathsDegradedNotification>(&notif.method, params)
                 .map(DaemonNotification::CompletePathsDegraded)
         }
+        zaino_protocol::NOTIFY_TRIGGER_CREATED => {
+            decode(&notif.method, params).map(DaemonNotification::TriggerCreated)
+        }
         other => {
             tracing::debug!(method = other, "ignoring unknown Daemon notification");
             None

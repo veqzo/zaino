@@ -8,6 +8,23 @@ impl ZainoShell {
     pub(super) fn reload_triggers(&mut self, cx: &mut gpui::Context<Self>) {
         self.triggers.update(cx, TriggersPage::reload);
     }
+
+    pub(super) fn handle_trigger_notification(
+        &mut self,
+        was_connected: bool,
+        notification: &crate::daemon_client::DaemonNotification,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if was_connected
+            && self.state.route == crate::model::NavRoute::Triggers
+            && matches!(
+                notification,
+                crate::daemon_client::DaemonNotification::TriggerCreated(_)
+            )
+        {
+            self.reload_triggers(cx);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -39,6 +56,7 @@ mod tests {
             next_run: Some(1_800_000_000),
             runs: 1,
             pause_reason: None,
+            created_by: Some("zaino-cli".into()),
         }]);
         mock.set_schedules(vec![Schedule {
             id: "2".into(),
@@ -52,6 +70,7 @@ mod tests {
             next_run: None,
             runs: 0,
             pause_reason: Some("manual".into()),
+            created_by: Some("zaino-client".into()),
         }]);
         mock.set_pr_watches(vec![PrWatch {
             id: "3".into(),
@@ -64,6 +83,7 @@ mod tests {
             next_run: Some(1_800_000_060),
             runs: 2,
             pause_reason: None,
+            created_by: None,
         }]);
         mock.set_trigger_history(
             TriggerKind::Heartbeat,
@@ -73,6 +93,7 @@ mod tests {
                 outcome: RunOutcome::Refused,
                 schedule: None,
                 reason: Some(DenialReason::UnsafeHarness),
+                cancelled_reason: None,
             }],
         );
     }
@@ -273,6 +294,46 @@ mod tests {
         })
         .expect("confirm delete");
         wait_for(app, window, &rt, |m| m.snapshot.heartbeats.is_empty());
+    }
+
+    #[gpui::test]
+    async fn trigger_created_notification_refreshes_view(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, TriggersViewModel::is_empty);
+
+        mock.set_heartbeats(vec![Heartbeat {
+            id: "9".into(),
+            config: HeartbeatCreate {
+                session_id: "sess-9".into(),
+                prompt: "Ping".into(),
+                trigger: TimeTrigger::OnUsageLimitReset,
+                max_runs: 3,
+            },
+            next_run: None,
+            runs: 0,
+            pause_reason: None,
+            created_by: Some("other-client".into()),
+        }]);
+        app.update(|cx| {
+            window.update(cx, |shell, _, cx| {
+                shell.apply_daemon_notification(
+                    &crate::daemon_client::DaemonNotification::TriggerCreated(
+                        zaino_protocol::TriggerCreatedNotification {
+                            kind: "heartbeat".into(),
+                            id: "9".into(),
+                            created_by: Some("other-client".into()),
+                        },
+                    ),
+                    cx,
+                );
+            })
+        })
+        .expect("deliver trigger.created");
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.heartbeats.len() == 1
+                && m.snapshot.heartbeats[0].created_by.as_deref() == Some("other-client")
+        });
     }
 
     #[gpui::test]

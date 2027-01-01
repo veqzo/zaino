@@ -72,6 +72,7 @@ pub(super) fn render_heartbeat_row(
         ),
         item.next_run,
         item.pause_reason.as_deref(),
+        item.created_by.as_deref(),
         &format!("{}/{} runs", item.runs, item.config.max_runs),
         model,
         fonts,
@@ -103,6 +104,7 @@ pub(super) fn render_schedule_row(
         ),
         item.next_run,
         item.pause_reason.as_deref(),
+        item.created_by.as_deref(),
         &format!("{} runs", item.runs),
         model,
         fonts,
@@ -125,6 +127,7 @@ pub(super) fn render_pr_watch_row(
         &format!("Session {}", item.config.session_id),
         item.next_run,
         item.pause_reason.as_deref(),
+        item.created_by.as_deref(),
         &format!("{}/{} wakes", item.runs, item.config.max_runs),
         model,
         fonts,
@@ -144,6 +147,7 @@ fn render_trigger_card(
     subtitle: &str,
     next_run: Option<i64>,
     pause_reason: Option<&str>,
+    created_by: Option<&str>,
     runs_label: &str,
     model: &TriggersViewModel,
     fonts: &FontFamilies,
@@ -243,6 +247,9 @@ fn render_trigger_card(
                         .font_features(tabular_figures())
                         .child(runs_label.to_owned()),
                 )
+                .when_some(created_by, |el, creator| {
+                    el.child(format!("Created by: {creator}"))
+                })
                 .when_some(pause_reason, |el, reason| {
                     el.child(
                         div()
@@ -496,6 +503,14 @@ fn render_history_entry(run: &HeartbeatRun, fonts: &FontFamilies) -> Div {
                 .text_size(unit(11.5))
                 .text_color(colors::DANGER.to_hsla())
                 .child(denial_reason_text(reason)),
+        );
+    }
+    if let Some(reason) = &run.cancelled_reason {
+        row = row.child(
+            div()
+                .text_size(unit(11.5))
+                .text_color(colors::WARNING.to_hsla())
+                .child(format!("Cancelled: {reason}")),
         );
     }
     if let Some(schedule) = &run.schedule {

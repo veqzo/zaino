@@ -463,6 +463,7 @@ impl ZainoShell {
         {
             self.reload_skill_packages(cx);
         }
+        self.handle_trigger_notification(was_connected, notification, cx);
         self.sync.apply_notification(notification);
         if let DaemonNotification::ScriptOutput(output) = notification {
             let output = output.clone();

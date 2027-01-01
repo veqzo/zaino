@@ -17,6 +17,12 @@ pub trait SessionHarnessAdapter: Send + Sync {
     /// Returns the subprocess command, arguments, and environment for a Session in `cwd`.
     fn launch_spec(&self, cwd: &Path) -> AcpLaunchSpec;
 
+    /// An ACP mode that routes every non-Guard approval to the Daemon.
+    /// A mode label alone cannot exclude saved grants or project overrides.
+    fn unattended_mode(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Checks the local prerequisites without starting a Session.
     fn check_login(&self, _paths: &DaemonPaths) -> anyhow::Result<()> {
         anyhow::bail!("login check unavailable")
@@ -33,6 +39,10 @@ pub trait SessionHarnessAdapter: Send + Sync {
 pub(crate) struct BuiltInHarnessAdapter(pub(crate) Harness);
 
 impl SessionHarnessAdapter for BuiltInHarnessAdapter {
+    fn unattended_mode(&self) -> Option<&'static str> {
+        self.0.unattended_mode()
+    }
+
     fn id(&self) -> &str {
         self.0.as_str()
     }
@@ -117,6 +127,10 @@ impl FakeHarnessAdapter {
 
 #[cfg(feature = "test-support")]
 impl SessionHarnessAdapter for FakeHarnessAdapter {
+    fn unattended_mode(&self) -> Option<&'static str> {
+        Some("default")
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

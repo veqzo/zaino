@@ -159,12 +159,78 @@ async fn cron_survives_downtime_without_catch_up_and_stops_at_cap() -> anyhow::R
 }
 
 #[tokio::test]
+async fn unattended_turn_forces_asking_mode_and_restores_user_choice() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = fixture("model_mode").await?;
+    rpc(
+        &mut ws,
+        METHOD_SESSION_SET_MODE,
+        json!({"session_id":session,"mode_id":"plan"}),
+    )
+    .await?;
+    create(&mut ws, &session, json!({"at":START+1}), 1).await?;
+    clock.send(START + 1)?;
+    wait_for_event(&mut ws, |e| {
+        e["event"]["text"] == "echo:check CI model=fast mode=default"
+    })
+    .await?;
+    wait_for_event(&mut ws, |e| e["event"]["state"] == "idle").await?;
+    let mut observer = h.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    rpc(
+        &mut ws,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id":session,"text":"manual"}),
+    )
+    .await?;
+    wait_for_event(&mut observer, |e| {
+        e["event"]["text"] == "echo:manual model=fast mode=plan"
+    })
+    .await?;
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_shot_and_busy_skip() -> anyhow::Result<()> {
     let (clock, h, mut ws, session) = fixture("permission_allow_deny").await?;
-    create(&mut ws, &session, json!({"at":START+1}), 3).await?;
+    let once = create(&mut ws, &session, json!({"at":START+1}), 3).await?;
     let id = create(&mut ws, &session, json!({"cron":"* * * * *"}), 1).await?;
     clock.send(START + 1)?;
-    wait_for_event(&mut ws, |e| e["event"]["kind"] == "permission_requested").await?;
+    assert_eq!(
+        collect_until_state(&mut ws, "idle").await?,
+        [json!("error")]
+    );
+    assert_eq!(
+        rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, once).await?,
+        json!([{"scheduled_at":START+1,"outcome":"refused","reason":"interactive_permission_required"}])
+    );
+    let replay = rpc(
+        &mut ws,
+        METHOD_SESSION_SUBSCRIBE,
+        json!({"session_id":session}),
+    )
+    .await?;
+    let events = replay["events"].as_array().context("events")?;
+    assert!(!events.iter().any(
+        |e| e["event"]["kind"] == "permission_requested" || e["event"]["state"] == "needs_you"
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"]["stop_reason"] == "cancelled")
+    );
+    let mut observer = h.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    rpc(
+        &mut ws,
+        METHOD_SESSION_PROMPT,
+        json!({"session_id":session, "text":"interactive"}),
+    )
+    .await?;
+    wait_for_event(&mut observer, |e| {
+        e["event"]["kind"] == "permission_requested"
+    })
+    .await?;
     clock.send(START + 60)?;
     assert_eq!(
         rpc(&mut ws, METHOD_HEARTBEAT_HISTORY, id).await?,

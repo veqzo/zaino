@@ -465,6 +465,7 @@ fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
         login_mode: zaino_harness::LoginMode::Private,
         orchestration: false,
         parent_id: None,
+        unattended: None,
         pending_results: std::collections::VecDeque::new(),
         dto,
         cwd: dir,

@@ -460,6 +460,7 @@ mod tests {
             authorization: None,
             orchestration: false,
             parent_id: None,
+            unattended: None,
             pending_results: std::collections::VecDeque::new(),
             dto: meta.dto,
             cwd: meta.cwd,

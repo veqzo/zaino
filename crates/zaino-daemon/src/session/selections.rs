@@ -190,6 +190,12 @@ impl SessionManager {
                     id: session_id.to_owned(),
                 });
             }
+            if record.unattended.is_some() && record.active_turn.is_some() {
+                return Err(SessionError::Busy {
+                    id: session_id.to_owned(),
+                    state: record.dto.state,
+                });
+            }
             let (Some(acp), Some(agent_session_id)) =
                 (record.acp.clone(), record.agent_session_id.clone())
             else {

@@ -197,6 +197,15 @@ impl Harness {
         self.adapter().asking_mode
     }
 
+    /// Asking mode verified to route all non-Guard approvals through ACP.
+    pub const fn unattended_mode(self) -> Option<&'static str> {
+        if self.adapter().unattended {
+            self.asking_mode()
+        } else {
+            None
+        }
+    }
+
     /// Whether `mode_id` is the asking mode of this Harness.
     pub fn is_asking_mode(self, mode_id: &str) -> bool {
         self.asking_mode() == Some(mode_id)
@@ -427,6 +436,7 @@ pub(crate) struct Adapter {
     pub(crate) usage_program: Option<&'static str>,
     pub(crate) default_login_mode: crate::LoginMode,
     pub(crate) steering: bool,
+    pub(crate) unattended: bool,
     pub(crate) asking_mode: Option<&'static str>,
     pub(crate) secret_env_vars: &'static [&'static str],
     pub(crate) account_reader: Option<crate::AccountReader>,

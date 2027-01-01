@@ -28,28 +28,37 @@ pub(super) enum PromptSource {
         prompt_id: Option<zaino_protocol::PromptId>,
         queued: Option<Arc<QueuedPrompt>>,
     },
-    Parent,
-    Wake,
+    Parent(Option<super::Run>),
+    Wake(super::Run),
     /// Intentionally non-forwarding: limits how far untrusted child text travels
     /// up the session tree and prevents parent-child reply loops.
     Child {
         session_id: String,
         turn: u64,
+        run: Option<super::Run>,
     },
 }
 
 impl PromptSource {
+    fn run(&self) -> Option<&super::Run> {
+        match self {
+            PromptSource::Wake(run) => Some(run),
+            PromptSource::Parent(run) | PromptSource::Child { run, .. } => run.as_ref(),
+            PromptSource::Client { .. } => None,
+        }
+    }
+
     fn prompt_id(&self) -> Option<&zaino_protocol::PromptId> {
         match self {
             Self::Client { prompt_id, .. } => prompt_id.as_ref(),
-            Self::Child { .. } | Self::Parent | Self::Wake => None,
+            Self::Child { .. } | Self::Parent(_) | Self::Wake(_) => None,
         }
     }
 
     fn attachments(&self) -> &[PromptAttachment] {
         match self {
             Self::Client { attachments, .. } => attachments,
-            Self::Child { .. } | Self::Parent | Self::Wake => &[],
+            Self::Child { .. } | Self::Parent(_) | Self::Wake(_) => &[],
         }
     }
 }
@@ -88,7 +97,9 @@ fn prompt_submitted_event(
     paths: &mut Vec<PromptResource>,
 ) -> SessionEventKind {
     match source {
-        PromptSource::Child { session_id, turn } => SessionEventKind::ChildResultSubmitted {
+        PromptSource::Child {
+            session_id, turn, ..
+        } => SessionEventKind::ChildResultSubmitted {
             session_id,
             turn,
             text: text.to_owned(),
@@ -105,7 +116,7 @@ fn prompt_submitted_event(
                 prompt_id,
             }
         }
-        PromptSource::Parent | PromptSource::Wake => SessionEventKind::PromptSubmitted {
+        PromptSource::Parent(_) | PromptSource::Wake(_) => SessionEventKind::PromptSubmitted {
             text: text.to_owned(),
             prompt_id: None,
         },
@@ -168,7 +179,14 @@ impl PromptCompletion {
             Ok(stop_reason) => {
                 if forward && stop_reason != "cancelled" {
                     let seq = guard.dto.latest_seq + 1;
-                    guard.pending_results.push_back(seq);
+                    let receipt = match &guard.unattended {
+                        Some(context) => super::PendingResult::Unattended {
+                            seq,
+                            run: context.run.clone(),
+                        },
+                        None => super::PendingResult::Interactive(seq),
+                    };
+                    guard.pending_results.push_back(receipt);
                 }
                 let completed = SessionEventKind::TurnCompleted { stop_reason };
                 let progress_changed = progress::reduce(&mut guard.dto.progress, &completed);
@@ -389,20 +407,39 @@ impl SessionManager {
         .await
     }
 
-    pub(crate) async fn wake(
-        self: &Arc<Self>,
-        session_id: &str,
-        text: String,
-    ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, PromptSource::Wake).await
-    }
+    fn record_prompt(
+        &self,
+        guard: &mut super::SessionRecord,
+        source: PromptSource,
+        text: &str,
+        paths: &mut Vec<PromptResource>,
+    ) -> Result<(), SessionError> {
+        let first_prompt = is_first_prompt(&source, guard);
+        let binding = if first_prompt {
+            let remote = self.workspaces.github_remote(&guard.dto.workspace_id)?;
+            progress::ticket_binding(
+                text,
+                remote.as_ref().map(|r| r.repository.as_str()),
+                zaino_protocol::BindingSource::FirstPrompt,
+            )
+        } else {
+            None
+        };
+        let changed = apply_prompt_binding(guard, binding);
+        let event = prompt_submitted_event(source, text, paths);
+        record_and_emit(guard, &self.notifications, event);
+        if changed {
+            self.ticket_bindings_changed.notify_one();
+            let progress = guard.dto.progress.clone().unwrap_or_default();
+            record_and_emit(
+                guard,
+                &self.notifications,
+                SessionEventKind::ProgressChanged { progress },
+            );
+        }
+        guard.queue.pop_front();
 
-    pub(crate) async fn agent_prompt(
-        self: &Arc<Self>,
-        session_id: &str,
-        text: String,
-    ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, PromptSource::Parent).await
+        Ok(())
     }
 
     pub(super) async fn submit(
@@ -425,12 +462,17 @@ impl SessionManager {
             guard.dto.workspace_id.clone()
         };
         self.require_folder(&workspace_id).await?;
-        let forward = matches!(source, PromptSource::Parent);
+        let forward = matches!(source, PromptSource::Parent(_));
+        let run = source.run();
         let attachment = entry.verify_attachment(source.attachments(), true).await?;
         let mut paths = Vec::new();
         let mut retried = false;
-        let (dto_snapshot, turn_id, acp, agent_session_id) = loop {
-            let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
+        let (dto_snapshot, turn_id, acp, agent_session_id, restore_mode) = loop {
+            let _lifecycle = entry.lifecycle.lock().await;
+            let (acp, agent_session_id, mode) =
+                self.ensure_live_agent(session_id, &entry, run).await?;
+            self.force_asking_mode(&entry, &acp, &agent_session_id, mode)
+                .await?;
             #[cfg(any(test, feature = "test-support"))]
             if let Err(err) = wait_for_test_admission_gate(self.paths.data_dir()).await {
                 tracing::warn!(?err, "Session admission test gate failed");
@@ -460,30 +502,7 @@ impl SessionManager {
                 continue;
             }
 
-            let first_prompt = is_first_prompt(&source, &guard);
-            let binding = if first_prompt {
-                let remote = self.workspaces.github_remote(&guard.dto.workspace_id)?;
-                progress::ticket_binding(
-                    &text,
-                    remote.as_ref().map(|r| r.repository.as_str()),
-                    zaino_protocol::BindingSource::FirstPrompt,
-                )
-            } else {
-                None
-            };
-            let changed = apply_prompt_binding(&mut guard, binding);
-            let event = prompt_submitted_event(source, &text, &mut paths);
-            record_and_emit(&mut guard, &self.notifications, event);
-            if changed {
-                self.ticket_bindings_changed.notify_one();
-                let progress = guard.dto.progress.clone().unwrap_or_default();
-                record_and_emit(
-                    &mut guard,
-                    &self.notifications,
-                    SessionEventKind::ProgressChanged { progress },
-                );
-            }
-            guard.queue.pop_front();
+            self.record_prompt(&mut guard, source, &text, &mut paths)?;
             let turn_id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
             guard.active_turn = Some(ActiveTurn {
                 id: turn_id,
@@ -497,7 +516,21 @@ impl SessionManager {
                 Some("prompt_submitted".to_owned()),
                 None,
             );
-            break (guard.dto.clone(), turn_id, acp, agent_session_id);
+            let restore_mode = mode.and_then(|asking| {
+                guard
+                    .dto
+                    .mode
+                    .as_ref()
+                    .filter(|m| m.current_id != asking)
+                    .map(|m| m.current_id.clone())
+            });
+            break (
+                guard.dto.clone(),
+                turn_id,
+                acp,
+                agent_session_id,
+                restore_mode,
+            );
         };
 
         let notifications = self.notifications.clone();
@@ -509,6 +542,14 @@ impl SessionManager {
             let result = acp
                 .prompt(&agent_session_id, &text, &paths, attachment)
                 .await;
+            super::unattended::restore_mode(
+                &entry_bg,
+                &acp,
+                &agent_session_id,
+                restore_mode,
+                &notifications,
+            )
+            .await;
             PromptCompletion { turn_id, forward }
                 .publish(result, &entry_bg, &notifications, &usage, &result_ready)
                 .await;
@@ -575,12 +616,13 @@ impl SessionManager {
         self: &Arc<Self>,
         session_id: &str,
         entry: &Arc<SessionEntry>,
-    ) -> Result<(Arc<AcpClient>, String), SessionError> {
-        let _lifecycle = entry.lifecycle.lock().await;
+        run: Option<&super::Run>,
+    ) -> Result<(Arc<AcpClient>, String, Option<&'static str>), SessionError> {
+        let mode;
         let (harness_id, cwd, agent_session_id, role, enabled) = {
-            let guard = entry.record.lock().await;
+            let mut guard = entry.record.lock().await;
             check_admission(&guard.dto, session_id)?;
-
+            mode = self.admit_permissions(&mut guard, run)?;
             let Some(agent_session_id) = guard.agent_session_id.clone() else {
                 return Err(SessionError::ReadOnly {
                     id: session_id.to_owned(),
@@ -589,7 +631,7 @@ impl SessionManager {
             };
 
             if let Some(acp) = guard.acp.clone() {
-                return Ok((acp, agent_session_id));
+                return Ok((acp, agent_session_id, mode));
             }
 
             (
@@ -696,7 +738,7 @@ impl SessionManager {
         if let Some(discovery) = agent.discovery {
             spawn_missing_tools_warning(Arc::clone(entry), self.notifications.clone(), discovery);
         }
-        Ok((acp, agent_session_id))
+        Ok((acp, agent_session_id, mode))
     }
 }
 

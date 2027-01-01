@@ -995,6 +995,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     usage_program: Some(usage::READER.program),
     default_login_mode: crate::LoginMode::Private,
     steering: false,
+    // Native permissions can replace Guards and older ACP versions ignore them.
+    unattended: false,
     asking_mode: Some("default"),
     secret_env_vars: &[],
     account_reader: None,

@@ -729,6 +729,14 @@ impl Agent<'_> {
         Ok(())
     }
 
+    fn change_mode_during_turn(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        match self.scenario.as_str() {
+            "withdraw_during" => self.withdraw_mode(),
+            "leave_asking" => self.report_plan_mode(),
+            _ => Ok(()),
+        }
+    }
+
     fn report_plan_mode(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         send_session_update(
             &mut self.stdout,
@@ -1068,12 +1076,7 @@ impl Agent<'_> {
                     || (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
                     || matches!(prompt_text, "wait for child" | "fail after child") =>
             {
-                if self.scenario == "withdraw_during" {
-                    self.withdraw_mode()?;
-                }
-                if self.scenario == "leave_asking" {
-                    self.report_plan_mode()?;
-                }
+                self.change_mode_during_turn()?;
                 send_update(&mut self.stdout, &self.session_id, "holding open")?;
                 while let Ok(Some(next_msg)) = self.rx.recv() {
                     if next_msg.get("method").and_then(Value::as_str) == Some("session/cancel") {

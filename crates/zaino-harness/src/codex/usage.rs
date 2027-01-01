@@ -149,12 +149,14 @@ fn merge_objects(dst: &mut Value, src: &Value) {
 
 fn parse(body: &Value) -> Vec<UsageWindow> {
     let mut windows = Vec::new();
-    let primary_limit_id = body["rateLimits"]["limitId"]
-        .as_str()
-        .filter(|id| !id.is_empty());
-    if body["rateLimits"].is_object() {
-        parse_snapshot(&body["rateLimits"], None, &mut windows);
+    let primary = &body["rateLimits"];
+    if primary.is_object() {
+        parse_snapshot(primary, None, &mut windows);
     }
+    let primary_limit_id = primary["limitId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| (!windows.is_empty()).then_some("codex"));
     if let Some(by_id) = body["rateLimitsByLimitId"].as_object() {
         for (limit_id, snapshot) in by_id {
             if primary_limit_id == Some(limit_id.as_str()) {
@@ -331,6 +333,20 @@ mod tests {
             (reader.login_path)(std::path::Path::new("/synthetic/home")),
             Some(std::path::PathBuf::from("/synthetic/home/.codex/auth.json"))
         );
+    }
+
+    #[test]
+    fn usage_reset_missing_limit_id_uses_codex_once() {
+        let limits = json!({"primary":{"usedPercent":42}});
+        let payload =
+            json!({"rateLimits":limits,"rateLimitsByLimitId":{"codex":limits,"extra":limits}});
+        let windows = (reader().parse)(&payload);
+        assert_eq!(
+            windows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            ["primary", "extra_primary"]
+        );
+        let only_by_id = json!({"rateLimits":{}, "rateLimitsByLimitId":{"codex":limits}});
+        assert_eq!((reader().parse)(&only_by_id).len(), 1);
     }
 
     #[test]

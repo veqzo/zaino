@@ -405,6 +405,7 @@ impl UsageTable {
                         div()
                             .text_size(unit(11.0))
                             .text_color(colors::WARNING.to_hsla())
+                            .debug_selector(move || format!("usage-limited-{}", harness.as_str()))
                             .child("Limit reached"),
                     )
                 },

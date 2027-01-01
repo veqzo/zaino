@@ -446,7 +446,10 @@ impl Registry {
             }
             entry.watch = Some(pr_watch::State::default());
             entry.item.next_run = Some(now);
-            entry.item.title = None;
+            entry.item.title = match &config {
+                Target::Watch { initial_title, .. } => initial_title.clone(),
+                _ => None,
+            };
             entry.item.pr_state = Some(zaino_protocol::PrState::Open);
             entry.item.last_error = None;
         }
@@ -531,12 +534,16 @@ impl Registry {
             Method::PrWatchResume | Method::ScheduleResume | Method::HeartbeatResume => {
                 if entry.item.runs >= entry.item.config.max_runs()
                     || (entry.item.next_run.is_none() && entry.reset_target.is_none())
-                    || entry.watch.as_ref().is_some_and(|w| w.ended.is_some())
+                    || entry.watch.as_ref().is_some_and(pr_watch::State::spent)
                 {
                     return Err(Error::invalid_params("trigger exhausted"));
                 }
                 entry.paused_for = None;
                 entry.item.pause_reason = None;
+                // An ended PR still has its last summary to deliver.
+                if entry.watch.as_ref().is_some_and(|w| w.ended.is_some()) {
+                    entry.item.next_run = Some(now);
+                }
                 if entry.item.next_run.is_some_and(|at| at <= now) {
                     entry.advance(now)?;
                 }

@@ -187,6 +187,11 @@ impl State {
         }
     }
 
+    /// The PR ended and its last summary is delivered.
+    pub(super) fn spent(&self) -> bool {
+        self.ended.is_some() && self.pending.is_empty()
+    }
+
     pub(super) fn advance(&mut self, item: &mut Heartbeat<Target>, now: i64) -> bool {
         if self.ended.is_some() && !self.pending.is_empty() {
             self.ready = true;
@@ -391,14 +396,16 @@ fn redact_tokens(input: &str) -> String {
         }
     }
     for prefix in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
-        while let Some(start) = out.find(prefix) {
+        let mut cursor = 0;
+        while let Some(start) = out[cursor..].find(prefix).map(|at| cursor + at) {
             let tail = &out[start + prefix.len()..];
             let len = tail
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                 .count();
             if len == 0 {
-                break;
+                cursor = start + prefix.len();
+                continue;
             }
             out.replace_range(start..start + prefix.len() + len, "[redacted]");
         }
@@ -484,16 +491,17 @@ async fn read(c: &PrWatchCreate, cancel: &CancellationToken) -> Result<Snapshot,
         let status = child.wait().await.map_err(|err| {
             watch_error(PrWatchErrorKind::Other, format!("gh wait failed: {err}"))
         })?;
-        if !status.success() {
-            let err_text = String::from_utf8_lossy(&err_bytes);
-            let (kind, message) = classify_stderr(&err_text);
-            return Err(watch_error(kind, message));
-        }
+        // The closed pipe makes `gh` fail, so the size check comes first.
         if out_truncated {
             return Err(watch_error(
                 PrWatchErrorKind::TooLarge,
                 "gh reply exceeded 1 MiB limit",
             ));
+        }
+        if !status.success() {
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            let (kind, message) = classify_stderr(&err_text);
+            return Err(watch_error(kind, message));
         }
         let snapshot: Snapshot = serde_json::from_slice(&out_bytes)
             .map_err(|_| watch_error(PrWatchErrorKind::Other, "gh returned invalid JSON"))?;
@@ -518,4 +526,58 @@ async fn read(c: &PrWatchCreate, cancel: &CancellationToken) -> Result<Snapshot,
         drop(child.wait().await);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::heartbeat::Registry;
+    use zaino_protocol::Method;
+
+    #[test]
+    fn a_pause_during_the_final_poll_keeps_the_summary_for_resume() {
+        let mut registry = Registry::default();
+        let config = PrWatchCreate {
+            mode: None,
+            session_id: "s".into(),
+            repo: "owner/repo".into(),
+            number: 1,
+            max_runs: 5,
+        };
+        let target = Target::Watch {
+            config,
+            prompt: String::new(),
+            initial_title: None,
+        };
+        let running = std::collections::HashSet::new();
+        assert!(registry.create(target, None, None, 0, &running).is_ok());
+        registry.entries[0].item.pause_reason = Some("manual".into());
+        let merged = Snapshot {
+            state: "MERGED".into(),
+            title: None,
+            reviews: Vec::new(),
+            checks: Vec::new(),
+        };
+        assert!(registry.polled(("1".into(), Ok(merged)), 10));
+        let id = Some(json!({"id": "1"}));
+        assert!(
+            registry
+                .apply(Method::PrWatchResume, id, 100, &running)
+                .is_ok()
+        );
+        let entry = &registry.entries[0];
+        assert!(entry.item.next_run.is_some_and(|at| at <= 130));
+        assert!(
+            entry
+                .watch
+                .as_ref()
+                .is_some_and(|w| w.ready && w.pending.contains("MERGED"))
+        );
+    }
+
+    #[test]
+    fn redaction_continues_after_a_bare_prefix() {
+        let text = redact_tokens("expected ghp_ prefix, got ghp_abc123");
+        assert_eq!(text, "expected ghp_ prefix, got [redacted]");
+    }
 }

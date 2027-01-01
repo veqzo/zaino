@@ -17,6 +17,11 @@ pub trait SessionHarnessAdapter: Send + Sync {
     /// Returns the subprocess command, arguments, and environment for a Session in `cwd`.
     fn launch_spec(&self, cwd: &Path) -> AcpLaunchSpec;
 
+    /// The Harness mode that asks before each action, if available.
+    fn asking_mode(&self) -> Option<&'static str> {
+        self.config_harness().and_then(Harness::asking_mode)
+    }
+
     /// Checks the local prerequisites without starting a Session.
     fn check_login(&self, _paths: &DaemonPaths) -> anyhow::Result<()> {
         anyhow::bail!("login check unavailable")
@@ -83,6 +88,7 @@ fn program_exists(program: &Path) -> bool {
 #[derive(Debug, Clone)]
 pub struct FakeHarnessAdapter {
     id: String,
+    asking_mode: Option<&'static str>,
     program: std::path::PathBuf,
     args: Vec<String>,
     env: BTreeMap<String, String>,
@@ -94,10 +100,18 @@ impl FakeHarnessAdapter {
     pub fn new(program: impl Into<std::path::PathBuf>) -> Self {
         Self {
             id: "fake".to_owned(),
+            asking_mode: Some("default"),
             program: program.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
         }
+    }
+
+    /// Simulates a Harness that keeps the Session mode.
+    #[must_use]
+    pub fn without_asking_mode(mut self) -> Self {
+        self.asking_mode = None;
+        self
     }
 
     /// Appends command-line arguments passed to the fake ACP agent.
@@ -117,6 +131,10 @@ impl FakeHarnessAdapter {
 
 #[cfg(feature = "test-support")]
 impl SessionHarnessAdapter for FakeHarnessAdapter {
+    fn asking_mode(&self) -> Option<&'static str> {
+        self.asking_mode
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

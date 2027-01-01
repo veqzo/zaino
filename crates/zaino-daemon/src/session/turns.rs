@@ -25,6 +25,34 @@ fn cancel_permission_logged(reply: AcpReply, message: &str) {
     }
 }
 
+pub(super) async fn await_prompt<T>(
+    prompt: impl Future<Output = T>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    manager: &std::sync::Weak<SessionManager>,
+    entry: &Arc<SessionEntry>,
+    turn_id: u64,
+) -> (T, bool) {
+    tokio::pin!(prompt);
+    let mut cancelled = false;
+    let result = if let Some(cancel) = cancel {
+        // Poll the prompt first so cancellation cannot precede session/prompt.
+        tokio::select! {
+            biased;
+            result = &mut prompt => result,
+            () = cancel.cancelled() => {
+                if let Some(manager) = manager.upgrade() {
+                    cancelled = manager.cancel_turn(entry, turn_id).await;
+                }
+                prompt.await
+            }
+        }
+    } else {
+        prompt.await
+    };
+
+    (result, cancelled)
+}
+
 impl SessionManager {
     /// Answers open permission requests with `cancelled`, then sends `session/cancel`.
     ///
@@ -39,6 +67,18 @@ impl SessionManager {
         let mut guard = entry.record.lock().await;
         guard.queue.clear();
         self.cancel_active(&entry, &mut guard, session_id)
+    }
+
+    async fn cancel_turn(self: &Arc<Self>, entry: &Arc<SessionEntry>, turn_id: u64) -> bool {
+        let mut guard = entry.record.lock().await;
+        if guard.active_turn.as_ref().map(|turn| turn.id) != Some(turn_id) {
+            return false;
+        }
+        let id = guard.dto.id.clone();
+        if let Err(error) = self.cancel_active(entry, &mut guard, &id) {
+            tracing::warn!(?error, "Could not cancel trigger turn");
+        }
+        true
     }
 
     pub(super) fn cancel_active(
@@ -125,8 +165,8 @@ impl SessionManager {
             && let Some(harness) = record.harness
             && let Some(signal) = harness.limit_signal(0, update)
         {
-            self.usage.observe_limit(harness, signal).await;
-            return false;
+            let run = record.limit_origin(&self.notifications);
+            self.usage.turn_limit(harness, signal, run).await;
         }
         if update["sessionUpdate"] == "config_option_update" {
             if params["sessionId"].as_str() == record.agent_session_id.as_deref()
@@ -225,8 +265,8 @@ impl SessionManager {
     }
 
     async fn pump_messages(
-        &self,
-        entry: &SessionEntry,
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
         acp: &Arc<AcpClient>,
         in_rx: &mut mpsc::UnboundedReceiver<AcpIncoming>,
         session_id: &str,
@@ -278,6 +318,14 @@ impl SessionManager {
                 cancel_permission_logged(reply, "failed to cancel permission for stopped Harness");
                 continue;
             }
+            if guard.unattended.is_some() {
+                self.deny(
+                    &mut guard,
+                    zaino_protocol::DenialReason::InteractivePermissionRequired,
+                );
+                cancel_permission_logged(reply, "failed to deny unattended permission");
+                continue;
+            }
             if guard
                 .active_turn
                 .as_ref()
@@ -302,8 +350,8 @@ impl SessionManager {
     }
 
     async fn commit_updates(
-        &self,
-        entry: &SessionEntry,
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
         acp: &Arc<AcpClient>,
         in_rx: &mut mpsc::UnboundedReceiver<AcpIncoming>,
         notice: &mut Option<zaino_harness::TurnFailure>,
@@ -323,6 +371,7 @@ impl SessionManager {
         let mut catalog_changed = false;
         for count in 1.. {
             catalog_changed |= self.apply_update(&mut guard, notice, &params).await;
+            self.check_unattended_mode(entry, &mut guard);
             if count == MAX_BATCH {
                 break;
             }
@@ -342,9 +391,32 @@ impl SessionManager {
         next
     }
 
+    fn check_unattended_mode(
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
+        guard: &mut SessionRecord,
+    ) {
+        if guard
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| !turn.restoring_mode)
+            && let Some(context) = &guard.unattended
+            && match context.required.as_deref() {
+                Some(required) => !guard.has_mode(required),
+                None => guard.dto.mode.is_some(),
+            }
+        {
+            self.deny(guard, zaino_protocol::DenialReason::ModeUnavailable);
+            let id = guard.dto.id.clone();
+            if self.cancel_active(entry, guard, &id).is_err() {
+                tracing::warn!("Failed to cancel unattended turn after mode change");
+            }
+        }
+    }
+
     async fn apply_selection(
-        &self,
-        entry: &SessionEntry,
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
         acp: &Arc<AcpClient>,
         change: super::acp::SelectionChange,
     ) {
@@ -358,30 +430,44 @@ impl SessionManager {
         }
         let mut catalog_changed = false;
         if !guard.dto.archived {
-            match change.update {
-                SelectionUpdate::Current {
-                    kind,
-                    requested,
-                    reported_before,
-                } => {
-                    let current = guard.selection_reports.get(&kind).copied().unwrap_or(0);
-                    if current == reported_before {
-                        update_selection(&mut guard, &self.notifications, kind, &requested);
-                    }
-                }
-                SelectionUpdate::ConfigOptions(options) => {
-                    catalog_changed = self
-                        .apply_and_publish_advertisement(
-                            &mut guard,
-                            &serde_json::json!({"configOptions": options}),
-                        )
-                        .await;
-                }
-            }
+            catalog_changed = self
+                .apply_selection_update(entry, &mut guard, change.update)
+                .await;
             drop(change.applied.send(guard.dto.clone()));
         }
         drop(guard);
         self.save_catalogs_if_changed(catalog_changed).await;
+    }
+
+    pub(super) async fn apply_selection_update(
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
+        guard: &mut SessionRecord,
+        update: SelectionUpdate,
+    ) -> bool {
+        let mut catalog_changed = false;
+        match update {
+            SelectionUpdate::Current {
+                kind,
+                requested,
+                reported_before,
+            } => {
+                let current = guard.selection_reports.get(&kind).copied().unwrap_or(0);
+                if current == reported_before {
+                    update_selection(guard, &self.notifications, kind, &requested);
+                }
+            }
+            SelectionUpdate::ConfigOptions(options) => {
+                catalog_changed = self
+                    .apply_and_publish_advertisement(
+                        guard,
+                        &serde_json::json!({"configOptions": options}),
+                    )
+                    .await;
+            }
+        }
+        self.check_unattended_mode(entry, guard);
+        catalog_changed
     }
 
     async fn handle_exit(&self, entry: &SessionEntry, acp: &Arc<AcpClient>) {

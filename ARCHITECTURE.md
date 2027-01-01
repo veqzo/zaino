@@ -262,9 +262,18 @@ An ACP turn error can add a limit hit before the next read. A read that was
 already in flight keeps the newer turn error. A cancelled manual refresh
 reaps the usage process and keeps the previous observation.
 
+An `on_usage_limit_reset` Heartbeat watches its Session's Harness. The Daemon
+records exhausted windows with the Heartbeats. A fresh read must show capacity
+in each exhausted window after any reported reset time. A limit without a
+window ID requires a fresh read with capacity in all reported windows. The
+Daemon saves the resulting wake-up before delivery. A reset also resumes
+Heartbeats paused by that limit, skipping missed clock ticks. Manual pauses
+remain in effect.
+
 Claude Code polls every five minutes with `CLAUDE_CODE_OAUTH_TOKEN` from the
 Daemon environment or its local secret configuration. It polls only while a
-Client is connected or a turn runs. A new Client or turn starts a read at once
+Client is connected, a turn runs or a Heartbeat waits for a reset.
+A new Client or turn starts a read at once
 when the last one is older than the interval. `[usage.claude]` in the
 Daemon's `daemon.toml` can set `base_url` and `poll_interval_seconds`. The
 Daemon adds `/api/oauth/usage` to the base URL. Custom URLs require HTTPS or a
@@ -377,6 +386,37 @@ and branch before restarting the Daemon. The retry mapping is in memory.
   This includes worktrees created by the Session tree.
 - `send_prompt`, `get_session` and `archive_session` take a direct child's
   `session_id`. The snapshot includes the last completed result.
+- `create_heartbeat` takes a prompt and trigger for the caller. The first
+  creation sets the Session's run budget (default 10, maximum 1000).
+  `delete_heartbeat` takes the ID of the caller's self-Heartbeat. Delete
+  it before replacing it. The registry preserves the remaining budget
+  across deletion and restart. Busy skips do not spend a run.
+- `create_schedule` takes a Role, prompt, trigger and optional `auto_archive`
+  for the caller's Workspace. Each request needs one interactive approval
+  within two minutes. Unattended requests fail immediately. The Daemon
+  checks the shared Schedule cap after approval.
+
+Under [ADR 0011](docs/adr/0011-unattended-runs-use-a-trigger-mode.md), every
+Harness accepts unattended turns. Only the Client, CLI and WebSocket API
+can select a trigger mode. Both MCP create tools reject a `mode` argument.
+The Daemon denies all ACP permission requests and MCP operations that need
+interactive approval. Native rules and hooks still apply.
+
+The Daemon reads the MCP caller's run after it receives the request body.
+Child Sessions use the Harness asking mode or, if absent, the user's mode.
+Only the trigger Session can use the override. When a child result wakes
+that Session, the Daemon checks the trigger registry and the original
+two-hour deadline. Deletion, manual pause, expiry or an unavailable
+registry makes the wake use the default mode. Delivery remains unattended.
+An elapsed one-shot or a spent run cap still permits the last run's override.
+
+The Daemon saves the user's mode before a cold resume or mode switch.
+The Harness must offer and keep the required mode throughout the turn.
+The Daemon cancels if the Harness changes or withdraws it. At turn end
+the Daemon holds the Session lifecycle lock while it restores the user's
+mode and publishes the final state. The saved choice protects the next
+interactive prompt across failures and restarts. Late permission requests
+stay denied until interactive admission. Steer cannot enter an unattended turn.
 
 After an MCP prompt finishes, the Daemon submits the child's text to the
 parent in an untrusted block with quoted content. Both the block and the

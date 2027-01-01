@@ -16,6 +16,8 @@ pub(crate) struct PersistedSessionMeta {
     pub(crate) effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) observed: Option<zaino_protocol::TicketBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restore_mode: Option<String>,
     pub(crate) dto: SessionDto,
     #[serde(default, skip_serializing_if = "zaino_harness::LoginMode::is_private")]
     pub(crate) login_mode: zaino_harness::LoginMode,
@@ -24,7 +26,7 @@ pub(crate) struct PersistedSessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
-    pub(crate) pending_results: std::collections::VecDeque<u64>,
+    pub(crate) pending_results: std::collections::VecDeque<super::PendingResult>,
     pub(crate) cwd: PathBuf,
     pub(crate) agent_session_id: Option<String>,
     pub(crate) supports_load_session: bool,
@@ -85,6 +87,7 @@ impl DamagedSession {
             login_mode: zaino_harness::LoginMode::Private,
             orchestration: false,
             parent_id: None,
+            restore_mode: None,
             pending_results: std::collections::VecDeque::new(),
             cwd: self.path.parent().map_or_default(Path::to_path_buf),
             agent_session_id: None,
@@ -523,6 +526,7 @@ mod tests {
             login_mode: zaino_harness::LoginMode::Private,
             orchestration: false,
             parent_id: None,
+            restore_mode: None,
             pending_results: std::collections::VecDeque::new(),
             cwd: dir.path().to_path_buf(),
             agent_session_id: None,

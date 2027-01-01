@@ -233,6 +233,35 @@ pub(super) async fn archive(
     archive_workspace(state, parsed, cancellation, None).await
 }
 
+fn check_confirmation(
+    workspaces: &crate::workspace::WorkspaceManager,
+    programs: &crate::programs::ProgramTable,
+    id: &str,
+    force: bool,
+    confirmation: Option<&str>,
+) -> Result<(), JsonRpcError> {
+    let checked = workspaces.check_archive(programs, id, force);
+    let message = match checked {
+        Err(error) if !force && error.to_string().contains("confirmation required") => {
+            error.to_string()
+        }
+        Err(error) => return Err(domain_error(error)),
+        Ok(()) if force && confirmation.is_some() => {
+            "Worktree changed since confirmation; confirmation required".to_owned()
+        }
+        Ok(()) => return Ok(()),
+    };
+    let revision = workspaces
+        .archive_revision(programs, id)
+        .map_err(domain_error)?;
+    if force && confirmation == Some(&revision) {
+        return Ok(());
+    }
+    let mut error = JsonRpcError::domain_error(message);
+    error.data = Some(serde_json::json!({"confirmation": revision}));
+    Err(error)
+}
+
 pub(in crate::server) async fn archive_workspace(
     state: &ServerState,
     parsed: WorkspaceArchiveParams,
@@ -253,12 +282,18 @@ pub(in crate::server) async fn archive_workspace(
     let (caller, target) = scope.map_or((None, None), |(caller, target)| (Some(caller), target));
     let child = caller.is_some();
     let preflight = caller.clone();
-    run_git_blocking(cancellation.clone(), move || {
-        match preflight {
-            Some(caller) => workspaces.check_child(&programs, &caller, &id, parsed.force),
-            None => workspaces.check_archive(&programs, &id, parsed.force),
-        }
-        .map_err(domain_error)
+    let confirmation = parsed.confirmation.clone();
+    run_git_blocking(cancellation.clone(), move || match preflight {
+        Some(caller) => workspaces
+            .check_child(&programs, &caller, &id, parsed.force)
+            .map_err(domain_error),
+        None => check_confirmation(
+            &workspaces,
+            &programs,
+            &id,
+            parsed.force,
+            confirmation.as_deref(),
+        ),
     })
     .await?;
     if cancellation.is_cancelled() {
@@ -315,6 +350,22 @@ pub(in crate::server) async fn archive_workspace(
                                 "Workspace archive incomplete after Session checks: {error:#}"
                             ))
                         })?;
+                }
+                if !child && parsed.force && parsed.confirmation.is_some() {
+                    check_confirmation(
+                        &workspaces,
+                        &programs,
+                        &parsed.workspace_id,
+                        true,
+                        parsed.confirmation.as_deref(),
+                    )
+                    .map_err(|mut error| {
+                        error.message = format!(
+                            "Sessions archived, worktree archive incomplete: {}",
+                            error.message
+                        );
+                        error
+                    })?;
                 }
                 workspaces
                     .remove_worktree(&programs, &parsed.workspace_id, parsed.force)

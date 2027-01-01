@@ -110,9 +110,8 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
     };
     let auth = auth.to_owned();
     let startup = state.sessions.discovery.lookup(&auth);
-    let live = state.sessions.caller(&auth).await;
     let has_orchestration = state.sessions.caller_has_orchestration(&auth).await;
-    if live.is_none() && startup.is_none() {
+    if has_orchestration.is_none() && startup.is_none() {
         return empty(StatusCode::UNAUTHORIZED);
     }
     // A Session without the orchestration Role must never access `/mcp`, during startup or when live.
@@ -145,6 +144,9 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             json!({"tools": super::display::tool_definitions()})
         }
         Some("tools/list") => json!({"tools": [
+            tool("create_heartbeat","Wake this Session. The first max_runs sets the Session tree budget (default 10) across replacements.",&["prompt","trigger"],&["max_runs"]),
+            tool("delete_heartbeat","Delete this Session's self-Heartbeat.",&["id"],&[]),
+            tool("create_schedule","Request one-time user approval for a Schedule in this Workspace.",&["role","prompt","trigger"],&["auto_archive"]),
             tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
             tool("get_session","Read Session state and last completed result.",&["session_id"],&[]),
             tool("send_prompt","Send another prompt to a child Session.",&["session_id","prompt"],&[]),
@@ -154,7 +156,8 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
         Some("tools/call") if is_display && (id.is_string() || id.is_number()) => {
-            let Some((caller, _calls, _session_cancel)) = live else {
+            let Some((caller, _, _calls, _session_cancel)) = state.sessions.caller(&auth).await
+            else {
                 return empty(StatusCode::UNAUTHORIZED);
             };
             match super::display::execute(state, &caller, &input["params"], &auth).await {
@@ -165,7 +168,8 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             }
         }
         Some("tools/call") if id.is_string() || id.is_number() => {
-            let Some((caller, calls, session_cancel)) = live else {
+            let Some((caller, run, calls, session_cancel)) = state.sessions.caller(&auth).await
+            else {
                 return empty(StatusCode::UNAUTHORIZED);
             };
             match execute(
@@ -173,6 +177,7 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
                 &caller,
                 &input["params"],
                 &auth,
+                run,
                 &calls,
                 &session_cancel,
             )
@@ -218,7 +223,11 @@ fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> 
         .map(|key| {
             (
                 (*key).to_owned(),
-                if matches!(*key, "force" | "archive_workspace") {
+                if *key == "trigger" {
+                    json!({"oneOf":[{"const":"on_usage_limit_reset"},{"type":"object","properties":{"at":{"type":"integer","description":"Unix seconds"}},"required":["at"],"additionalProperties":false},{"type":"object","properties":{"cron":{"type":"string","description":"Five fields in Daemon local time"}},"required":["cron"],"additionalProperties":false}]})
+                } else if *key == "max_runs" {
+                    json!({"type":"integer","minimum":1,"maximum":1000,"default":10})
+                } else if matches!(*key, "force" | "archive_workspace" | "auto_archive") {
                     json!({"type":"boolean"})
                 } else {
                     json!({"type":"string","minLength":1})
@@ -348,11 +357,82 @@ async fn linked_cancellation_prevents_script_start_when_session_cancelled() {
     assert!(!dir.path().join("marker").exists());
 }
 
+const UNATTENDED_DENIAL: &str = "Unattended turn denied interactive permission";
+
+async fn check_tool_access(
+    state: &ServerState,
+    caller: &zaino_protocol::SessionDto,
+    params: &Value,
+    run: Option<&crate::session::Run>,
+) -> Result<(), String> {
+    let args = &params["arguments"];
+    if let Some(origin) = run
+        && (params["name"] == "create_schedule"
+            || (args["force"] == true
+                && matches!(
+                    params["name"].as_str(),
+                    Some("archive_workspace" | "archive_session")
+                )))
+    {
+        state.sessions.deny_tool(&caller.id, origin).await;
+        return Err(UNATTENDED_DENIAL.into());
+    }
+    if let Some(id) = args["session_id"].as_str()
+        && !state.sessions.owns_child(&caller.id, id).await
+    {
+        return Err("Unknown child Session".into());
+    }
+    Ok(())
+}
+
+async fn trigger_tool(
+    state: &ServerState,
+    caller: &zaino_protocol::SessionDto,
+    name: &str,
+    args: &Value,
+    auth: &str,
+) -> Result<Value, String> {
+    if matches!(name, "create_heartbeat" | "create_schedule") && args.get("mode").is_some() {
+        return Err("Only users can set the trigger mode".into());
+    }
+    let result = match name {
+        "create_heartbeat" => {
+            state
+                .heartbeats
+                .create_self(&state.sessions, caller, args.clone())
+                .await
+        }
+        "delete_heartbeat" => state.heartbeats.delete_self(&caller.id, args).await,
+        "create_schedule" => {
+            let approved = state
+                .heartbeats
+                .request_schedule(&state.sessions, caller, args.clone())
+                .await?;
+            state
+                .sessions
+                .caller(auth)
+                .await
+                .ok_or("Session is no longer live")?;
+            state
+                .heartbeats
+                .schedule(
+                    &state.sessions,
+                    Some(approved),
+                    Some(format!("mcp:{}", caller.id)),
+                )
+                .await
+        }
+        _ => return Err("Unknown trigger tool".into()),
+    };
+    result.map_err(|e| e.message)
+}
+
 async fn execute(
     state: &ServerState,
     caller: &zaino_protocol::SessionDto,
     params: &Value,
     auth: &str,
+    run: Option<crate::session::Run>,
     calls: &tokio::sync::Semaphore,
     session_cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Value, String> {
@@ -367,12 +447,11 @@ async fn execute(
     };
     live().await?;
     let args = &params["arguments"];
-    if let Some(id) = args["session_id"].as_str()
-        && !state.sessions.owns_child(&caller.id, id).await
-    {
-        return Err("Unknown child Session".into());
-    }
+    check_tool_access(state, caller, params, run.as_ref()).await?;
     Ok(match params["name"].as_str() {
+        Some(name @ ("create_heartbeat" | "delete_heartbeat" | "create_schedule")) => {
+            return trigger_tool(state, caller, name, args, auth).await;
+        }
         Some("archive_workspace") => {
             let parsed = serde_json::from_value(args.clone())
                 .map_err(|_| "Invalid Workspace archive arguments")?;
@@ -410,6 +489,7 @@ async fn execute(
                     },
                     Some(caller.id.clone()),
                     Some(slot),
+                    run.clone(),
                     // An MCP call has no cancel. The ACP limits bound the start.
                     &crate::session::StartSignals::default(),
                 )
@@ -419,7 +499,7 @@ async fn execute(
                 )?;
             let session = state
                 .sessions
-                .agent_prompt(&created.id, text.to_owned())
+                .agent_prompt(&created.id, text.to_owned(), run)
                 .await
                 .map_err(|_| "Session created but prompt failed")?;
             Ok(json!(session))
@@ -440,7 +520,7 @@ async fn execute(
                 .ok_or("Missing prompt")?;
             state
                 .sessions
-                .agent_prompt(id, text.to_owned())
+                .agent_prompt(id, text.to_owned(), run)
                 .await
                 .map(|dto| json!(dto))
                 .map_err(|_| "Cannot prompt Session")
@@ -463,6 +543,7 @@ async fn execute(
                     .ok_or("Expected boolean force")?;
                 let parsed = zaino_protocol::WorkspaceArchiveParams {
                     workspace_id: target.workspace_id,
+                    confirmation: None,
                     force,
                 };
                 return super::handlers::workspace::archive_workspace(
@@ -482,7 +563,7 @@ async fn execute(
                 .map_err(|_| "Cannot archive Session")
         }
         Some("create_workspace") => {
-            create_workspace(state, caller, args, auth, session_cancel).await
+            create_workspace(state, caller, args, auth, session_cancel, run.as_ref()).await
         }
         Some("run_check") => {
             let _guard = state.workspaces.lifecycle.read().await;
@@ -493,6 +574,7 @@ async fn execute(
                 workspace,
                 zaino_protocol::WorkspaceScript::Check,
                 session_cancel,
+                run.as_ref().map(|r| (caller.id.as_str(), r)),
             )
             .await
         }
@@ -506,6 +588,7 @@ async fn create_workspace(
     args: &Value,
     auth: &str,
     session_cancel: &tokio_util::sync::CancellationToken,
+    run: Option<&crate::session::Run>,
 ) -> Result<Value, &'static str> {
     use zaino_protocol::{
         JsonRpcNotification, NOTIFY_WORKSPACE_CHANGED, WorkspaceChangedNotification,
@@ -528,7 +611,11 @@ async fn create_workspace(
     let _guard = workspaces.lifecycle.clone().read_owned().await;
     let key = (caller.id.clone(), branch.clone());
     live().await?;
-    let retry = state.orchestration.pending.lock().await.remove(&key);
+    let retry = if run.is_none() {
+        state.orchestration.pending.lock().await.remove(&key)
+    } else {
+        None
+    };
     let workspace = if let Some(id) = retry {
         workspaces.get(&id).map_err(|_| "Unknown Workspace")?
     } else {
@@ -581,8 +668,12 @@ async fn create_workspace(
         workspace.clone(),
         zaino_protocol::WorkspaceScript::Setup,
         session_cancel,
+        run.map(|r| (caller.id.as_str(), r)),
     )
     .await;
+    if matches!(setup, Err(UNATTENDED_DENIAL)) {
+        return Err(UNATTENDED_DENIAL);
+    }
     if matches!(setup, Err(SETUP_APPROVAL)) {
         state
             .orchestration
@@ -601,6 +692,7 @@ async fn script(
     workspace: zaino_protocol::WorkspaceDto,
     kind: zaino_protocol::WorkspaceScript,
     session_cancel: &tokio_util::sync::CancellationToken,
+    origin: Option<(&str, &crate::session::Run)>,
 ) -> Result<Value, &'static str> {
     use zaino_protocol::{
         JsonRpcNotification, NOTIFY_SCRIPT_OUTPUT, ScriptOutputEvent, ScriptOutputNotification,
@@ -616,6 +708,7 @@ async fn script(
     let _registration = state
         .workspace_jobs
         .register_token(operation_id.clone(), cancel.clone());
+    let unattended = origin.is_some();
     let outcome = tokio::task::spawn_blocking(move || {
         let output = std::cell::RefCell::new(String::new());
         let send = |event| {
@@ -631,7 +724,7 @@ async fn script(
             )));
         };
         let result = crate::workspace::script::run_script(
-            Some(&paths),
+            Some((&paths, unattended)),
             std::path::Path::new(&workspace.path),
             kind,
             &cancel,
@@ -659,6 +752,9 @@ async fn script(
             .map(|code| json!({"exit_code":code,"output":output.into_inner()}))
             .map_err(|error| {
                 if error.is::<crate::workspace::script::ApprovalRequired>() {
+                    if unattended {
+                        return UNATTENDED_DENIAL;
+                    }
                     match kind {
                         zaino_protocol::WorkspaceScript::Setup => SETUP_APPROVAL,
                         zaino_protocol::WorkspaceScript::Check => {
@@ -671,5 +767,9 @@ async fn script(
             })
     })
     .await;
-    outcome.map_err(|_| "Script task failed")?
+    let result = outcome.map_err(|_| "Script task failed")?;
+    if let (Err(UNATTENDED_DENIAL), Some((id, run))) = (&result, origin) {
+        state.sessions.deny_tool(id, run).await;
+    }
+    result
 }

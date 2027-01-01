@@ -16,6 +16,7 @@ pub(super) enum PaletteAction {
     EffectiveConfig,
     SkillPackages,
     Lineups,
+    Triggers,
     Settings,
     AddDaemon,
     TogglePanel,
@@ -155,6 +156,7 @@ impl PaletteView {
             action("Effective config", PaletteAction::EffectiveConfig, None),
             action("Skill packages", PaletteAction::SkillPackages, None),
             action("Lineups", PaletteAction::Lineups, None),
+            action("Triggers", PaletteAction::Triggers, None),
             action("Settings", PaletteAction::Settings, None),
             action(
                 "Toggle panel",

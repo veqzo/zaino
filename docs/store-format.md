@@ -146,6 +146,41 @@ A successful adoption replaces the Store source atomically and updates the manif
 
 The same directory holds the Workspace registry, `workspaces.json`. Its optional `removing_worktrees` list names the Workspaces whose archive started to remove the checkout (see [Managed Workspaces](../ARCHITECTURE.md#managed-workspaces)). A Daemon keeps fields that it does not know.
 
+### Machine-local Heartbeats, Schedules and PR Watches
+
+The Daemon stores Heartbeats, PR Watches, Schedules, saved prompts, run history and exhausted Usage windows in `heartbeats.json` in its OS data directory. Only the current user can access the file. It never syncs with the Store.
+
+All three create commands accept `--mode <id>`. The optional `config.mode` field holds a Harness mode ID of up to 256 UTF-8 bytes. Blank IDs and control characters are invalid. Records without this field use the Harness asking mode. If the Harness has no asking mode, the Session keeps the user's mode. The Daemon refuses a run if the Harness cannot use the required mode.
+
+The Daemon denies permission requests. Repository rules and hooks still apply. A mode that skips prompts runs every command. A PR Watch prompt includes text from other people.
+
+The Daemon preserves the user's mode in the optional `restore_mode` field in the Session's `meta.json`. It restores the mode at turn end and checks it again before the next interactive prompt. If restoration still fails, the prompt fails and the saved choice remains. An explicit user mode change replaces that choice.
+
+Pending child results can include the trigger Session ID (`run.root`), mode (`run.mode`) and start time in Unix seconds (`run.started_at`). Older receipts use `run.scheduled_at` for the start time. Without a trigger Session ID or mode, the result uses the default. The override expires two hours after the run starts. A manual pause, deletion or unreadable registry also makes result delivery use the default.
+
+The Daemon reads the old history reasons `unsafe_harness` and `asking_mode_unavailable` as `mode_unavailable`.
+
+A Schedule stores the source Workspace ID and Role. At each run the Daemon reads the active Lineup. A Usage reset trigger watches the Harness assigned at creation. Up to ten Schedules can be active, including Schedules waiting for automatic resume after a Usage limit. Manual pause releases a slot.
+
+Read the prompt from stdin for both commands. For example, in a POSIX shell, redirect a local file.
+
+```sh
+zaino-daemon heartbeat create "$session_id" --cron '0 9 * * *' < prompt.txt
+zaino-daemon schedule create "$workspace_id" "$role" --cron '0 9 * * *' < prompt.txt
+```
+
+The optional `--prompt` argument can expose the text in shell history and process lists. Each prompt can contain up to 32 KiB. The Daemon accepts up to 50 Heartbeats and PR Watches combined with 1 to 1000 runs each. Each trigger keeps the last 100 history entries.
+
+Use `zaino-daemon pr-watch create <session_id> <owner/repo> <number> [--max-runs N]` to watch a pull request. The default is 10 runs. Use `pr-watch list` and `pr-watch pause|resume|delete|history <id>` to manage watches. WebSocket methods use the `pr_watch.` prefix.
+
+The first successful `gh` read sets the baseline. Every 30 seconds the Daemon compares review and check fingerprints with the last successful read. It saves the fingerprints and pending digest in `heartbeats.json`. A busy Session keeps the digest for the next poll. Each field is limited to 512 characters. A marker indicates when additional changes exceed the 32 KiB digest limit. Submitted and refused attempts consume the digest and count toward the run cap.
+
+Use `--at <unix-seconds>` or `--on-usage-limit-reset` instead of `--cron` for other triggers. Use `--keep-workspace` to disable automatic archive. The CLI also accepts `schedule list` and `schedule pause|resume|delete|history <id>`. The corresponding WebSocket methods use the `schedule.` prefix.
+
+A Schedule waits for child turns and result delivery before stopping the Harness processes. Five retained worktrees pause that Schedule. Archive a retained worktree before resuming. If the Daemon cannot load `heartbeats.json`, trigger requests fail until you repair the file and restart the Daemon.
+
+A run uses a new branch from the source HEAD. Automatic archive retains the branch. It keeps the checkout if the branch has commits outside the source HEAD, if the checkout has local files or changes, or if Git cannot verify it. History records the archive decision. A stop during delivery can leave a pending history entry and a registered worktree. Restart skips elapsed clock ticks.
+
 ### Machine-local model catalog
 
 The Daemon stores `model-catalog.json` in its OS data directory. The file

@@ -328,9 +328,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 
     let args: Vec<_> = std::env::args_os().collect();
-    if let Some(output) = args
-        .windows(2)
-        .find_map(|pair| (pair[0] == "--usage-response").then_some(&pair[1]))
+    if args.iter().any(|arg| arg == "/usage")
+        && let Some(output) = args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--usage-response").then_some(&pair[1]))
     {
         return fake_usage_command(&args, output);
     }
@@ -463,7 +464,10 @@ fn serve(args: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn std::error::Er
             "initialize" => agent.initialize(id, &msg)?,
             "session/new" => agent.new_session(id, method, params)?,
             "session/set_model" | "session/set_mode"
-                if agent.scenario == "model_mode"
+                if method == "session/set_mode"
+                    && params.is_some_and(|p| p["modeId"] == "default")
+                    || agent.args.iter().any(|arg| arg == "--advertise-modes")
+                    || matches!(agent.scenario.as_str(), "model_mode" | "orchestration")
                     || agent.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) =>
             {
                 agent.set_selection(id, method, params)?
@@ -547,6 +551,17 @@ impl Agent<'_> {
         Ok(())
     }
 
+    fn advertise_modes(&self, result: &mut Value) {
+        if self.args.iter().any(|arg| arg == "--advertise-modes")
+            || matches!(
+                self.scenario.as_str(),
+                "orchestration" | "wrong_mode" | "leave_asking"
+            )
+        {
+            result["modes"] = mode_selection(&self.current_mode);
+        }
+    }
+
     fn load_options(&self) -> Value {
         let mut result = json!({});
         match self.scenario.as_str() {
@@ -591,6 +606,7 @@ impl Agent<'_> {
                 }
             }
         }
+        self.advertise_modes(&mut result);
         result
     }
 
@@ -661,6 +677,7 @@ impl Agent<'_> {
         }
         if let Some(req_id) = id {
             let mut result = json!({"sessionId": self.session_id});
+            self.advertise_modes(&mut result);
             if self.scenario == "config_options" {
                 result["configOptions"] = config_options("fast");
             }
@@ -703,6 +720,32 @@ impl Agent<'_> {
         Ok(None)
     }
 
+    fn withdraw_mode(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        send_session_update(
+            &mut self.stdout,
+            &self.session_id,
+            &json!({"sessionUpdate":"config_option_update", "configOptions":config_options("deep")}),
+        )?;
+        Ok(())
+    }
+
+    fn change_mode_during_turn(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        match self.scenario.as_str() {
+            "withdraw_during" => self.withdraw_mode(),
+            "leave_asking" => self.report_plan_mode(),
+            _ => Ok(()),
+        }
+    }
+
+    fn report_plan_mode(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        send_session_update(
+            &mut self.stdout,
+            &self.session_id,
+            &json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
+        )?;
+        Ok(())
+    }
+
     fn set_selection(
         &mut self,
         id: Option<Value>,
@@ -712,6 +755,8 @@ impl Agent<'_> {
         let Some(req_id) = id else { return Ok(None) };
         let accepted = params.is_some_and(|params| {
             params["sessionId"] == self.session_id
+                && !(self.scenario == "reject_plan" && params["modeId"] == "plan")
+                && !(self.scenario == "reject_restore" && params["modeId"] == "default")
                 && match method {
                     "session/set_model" => {
                         matches!(params["modelId"].as_str(), Some("fast" | "deep"))
@@ -721,7 +766,11 @@ impl Agent<'_> {
         });
         let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
         if accepted {
-            if self.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) {
+            if self.scenario == "withdraw_before" {
+                self.withdraw_mode()?;
+            } else if self.scenario == "wrong_mode" {
+                self.report_plan_mode()?;
+            } else if self.bad_behavior == Some(BadBehavior::ReportsDifferentSelection) {
                 let update = if method == "session/set_model" {
                     json!({
                         "sessionUpdate": "current_model_update",
@@ -1022,10 +1071,12 @@ impl Agent<'_> {
             "steering" => self.steering_turn()?,
             "images" if prompt_text == "hold" => self.slow_reply(None)?,
             "slow_reply" => self.slow_reply(attachment.filter(|_| prompt_text == "review"))?,
-            "hold_open" | "orchestration"
-                if (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
+            "hold_open" | "orchestration" | "leave_asking" | "withdraw_during"
+                if matches!(self.scenario.as_str(), "leave_asking" | "withdraw_during")
+                    || (self.scenario == "hold_open" && !(self.ignore_cancel && self.loaded))
                     || matches!(prompt_text, "wait for child" | "fail after child") =>
             {
+                self.change_mode_during_turn()?;
                 send_update(&mut self.stdout, &self.session_id, "holding open")?;
                 while let Ok(Some(next_msg)) = self.rx.recv() {
                     if next_msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
@@ -1041,6 +1092,7 @@ impl Agent<'_> {
                 }
                 "cancelled"
             }
+            "orchestration" if prompt_text == "ask unattended" => self.permission_choice()?,
             "permission_allow_deny" => self.permission_choice()?,
             "permission_answer" => self.permission_answer()?,
             "permission_after_cancel" => self.permission_after_cancel()?,
@@ -1427,6 +1479,9 @@ impl Agent<'_> {
     fn echo(&mut self, prompt_text: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
         Ok({
             let reply = match self.scenario.as_str() {
+                "orchestration" if self.args.iter().any(|arg| arg == "--echo-mode") => {
+                    format!("echo:{prompt_text} mode={}", self.current_mode)
+                }
                 "model_mode" => format!(
                     "echo:{prompt_text} model={} mode={}",
                     self.current_model, self.current_mode

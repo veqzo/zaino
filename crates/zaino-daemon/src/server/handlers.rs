@@ -58,6 +58,7 @@ pub(crate) struct ServerState {
     pub(super) completions: completion::Completions,
     pub(super) orchestration: Arc<super::orchestration::Tools>,
     pub(crate) container_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
+    pub(super) heartbeats: super::heartbeat::Handle,
     pub(crate) usage: Arc<crate::usage::UsageManager>,
     pub(crate) auth: DaemonAuth,
     pub(crate) paths: DaemonPaths,
@@ -71,6 +72,12 @@ pub(crate) struct ServerState {
     pub(crate) sessions: Arc<SessionManager>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ClientInfo {
+    pub(super) capabilities: Option<zaino_protocol::ClientCapabilities>,
+    pub(super) name: Option<String>,
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "The exhaustive method table keeps each RPC beside its handler for review"
@@ -79,7 +86,7 @@ pub(crate) struct ServerState {
 pub(crate) async fn dispatch_request(
     state: &ServerState,
     visibility: &crate::session::ticket_cache::Visibility,
-    client: &mut Option<zaino_protocol::ClientCapabilities>,
+    client: &mut ClientInfo,
     req: JsonRpcRequest,
     method: Option<Method>,
     cancellation: CancellationToken,
@@ -98,7 +105,7 @@ pub(crate) async fn dispatch_request(
     // Notifications from client without `id` do not expect a response, except invalid requests.
     let id = req.id?;
 
-    if method != Some(Method::Initialize) && client.is_none() {
+    if method != Some(Method::Initialize) && client.capabilities.is_none() {
         return Some((
             JsonRpcResponse::err(Some(id), JsonRpcError::not_initialized()),
             false,
@@ -162,6 +169,39 @@ pub(crate) async fn dispatch_request(
         Method::LineupList => lineup::list(state, req.params).await,
         Method::LineupActivate => lineup::activate(state, req.params).await,
         Method::LineupUpdate => lineup::update(state, req.params).await,
+        Method::PrWatchCreate => {
+            state
+                .heartbeats
+                .watch(&state.sessions, req.params, client.name.clone())
+                .await
+        }
+        Method::HeartbeatCreate => {
+            state
+                .heartbeats
+                .create(&state.sessions, req.params, client.name.clone())
+                .await
+        }
+        Method::ScheduleCreate => {
+            state
+                .heartbeats
+                .schedule(&state.sessions, req.params, client.name.clone())
+                .await
+        }
+        Method::ScheduleList
+        | Method::SchedulePause
+        | Method::ScheduleResume
+        | Method::ScheduleDelete
+        | Method::ScheduleHistory
+        | Method::PrWatchList
+        | Method::HeartbeatList
+        | Method::PrWatchPause
+        | Method::HeartbeatPause
+        | Method::PrWatchResume
+        | Method::HeartbeatResume
+        | Method::PrWatchDelete
+        | Method::HeartbeatDelete
+        | Method::PrWatchHistory
+        | Method::HeartbeatHistory => state.heartbeats.request(method, req.params).await,
         Method::UsageGet => match reject_unexpected_params(req.params) {
             Ok(()) => to_json(&state.usage.get().await),
             Err(error) => Err(error),
@@ -186,7 +226,8 @@ pub(crate) async fn dispatch_request(
         Method::SessionProgressRefresh => session::refresh(state, req.params, cancellation).await,
         Method::SessionProgressShown => session::shown(state, visibility, req.params),
         Method::SessionSubscribe => {
-            handle_session_subscribe(state, visibility, req.params, client.as_ref()).await
+            handle_session_subscribe(state, visibility, req.params, client.capabilities.as_ref())
+                .await
         }
         Method::SessionImageRead => handle_session_image_read(state, req.params).await,
         Method::ClientFocus => {
@@ -243,14 +284,16 @@ async fn handle_usage_refresh(
     to_json(&state.usage.refresh(params.harness, cancellation).await?)
 }
 
-fn parse_required_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {
+pub(super) fn parse_required_params<T: DeserializeOwned>(
+    params: Option<Value>,
+) -> Result<T, JsonRpcError> {
     let Some(val) = params else {
         return Err(JsonRpcError::invalid_params("missing required params"));
     };
     serde_json::from_value(val).map_err(|err| JsonRpcError::invalid_params(err.to_string()))
 }
 
-fn reject_unexpected_params(params: Option<Value>) -> Result<(), JsonRpcError> {
+pub(super) fn reject_unexpected_params(params: Option<Value>) -> Result<(), JsonRpcError> {
     match params {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Object(map)) if map.is_empty() => Ok(()),

@@ -7,6 +7,8 @@ pub(super) struct Notices {
     pub(super) sink: Box<dyn Fn(String)>,
     pub(super) active: bool,
     pub(super) activation: Option<gpui::Subscription>,
+    pub(super) last_input: Option<Instant>,
+    pending: Vec<(String, String)>,
     recent: Vec<(String, AttentionKind, Instant)>,
 }
 
@@ -18,13 +20,27 @@ impl Notices {
             }),
             active: false,
             activation: None,
+            last_input: None,
+            pending: Vec::new(),
             recent: Vec::new(),
         }
     }
 }
 
 impl ZainoShell {
-    pub(super) fn notify_session(&mut self, notice: &SessionAttention, cx: &Context<Self>) {
+    pub(super) fn report_focus(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let focused = self.notices.active;
+        self.tokio_rt.spawn(async move {
+            if let Err(error) = client.report_focus(focused).await {
+                tracing::debug!(%error, "failed to report window focus");
+            }
+        });
+    }
+
+    pub(super) fn notify_session(&mut self, notice: &SessionAttention, cx: &mut Context<Self>) {
         let session = self
             .workspace_shell
             .model
@@ -32,7 +48,12 @@ impl ZainoShell {
         if session.is_some_and(|session| session.archived) {
             return;
         }
+        let now = cx.background_executor().now();
         if self.notices.active
+            && self
+                .notices
+                .last_input
+                .is_some_and(|time| now.duration_since(time) < Duration::from_secs(180))
             && self.state.route == NavRoute::Workspace
             && self
                 .workspace_shell
@@ -45,7 +66,6 @@ impl ZainoShell {
         {
             return;
         }
-        let now = cx.background_executor().now();
         let recent = &mut self.notices.recent;
         recent.retain(|(_, _, time)| now.duration_since(*time) < Duration::from_secs(5));
         if recent
@@ -63,11 +83,39 @@ impl ZainoShell {
         let title = session
             .and_then(|session| session.title.as_deref())
             .map_or_default(clean_title);
-        (self.notices.sink)(if title.is_empty() {
+        let message = if title.is_empty() {
             status.to_owned()
         } else {
             format!("{status} — {title}")
-        });
+        };
+        let pending = &mut self.notices.pending;
+        pending.push((notice.session_id.clone(), message));
+        if pending.len() == 1 {
+            let timer = cx.background_executor().timer(Duration::from_millis(500));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                drop(this.update(cx, |shell, _| shell.notices.flush()));
+            })
+            .detach();
+        }
+    }
+}
+
+impl Notices {
+    fn flush(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        let count = pending
+            .iter()
+            .map(|(id, _)| id)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        if count > 1 {
+            (self.sink)(format!("{count} Sessions need attention"));
+        } else {
+            for (_, message) in pending {
+                (self.sink)(message);
+            }
+        }
     }
 }
 

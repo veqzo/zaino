@@ -6,6 +6,8 @@ mod completion;
 mod diff;
 mod file_ref;
 mod harness_kind;
+pub mod heartbeat;
+pub use heartbeat::*;
 mod image;
 pub mod relay;
 pub use file_ref::{is_bidi_or_zero_width_format, parse_file_target};

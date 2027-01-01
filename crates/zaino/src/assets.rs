@@ -42,6 +42,8 @@ pub enum IconName {
     SkillPackages,
     /// Lineups page icon (`icons/lineups.svg`).
     Lineups,
+    /// Triggers page icon (`icons/triggers.svg`).
+    Triggers,
     /// Workspace group chevron (`icons/chevron.svg`).
     Chevron,
     /// Plain file icon for binary diff previews (`icons/file.svg`).
@@ -75,6 +77,7 @@ impl IconName {
             Self::AgentConfig => "icons/agent-config.svg",
             Self::SkillPackages => "icons/skill-packages.svg",
             Self::Lineups => "icons/lineups.svg",
+            Self::Triggers => "icons/triggers.svg",
             Self::Chevron => "icons/chevron.svg",
             Self::File => "icons/file.svg",
             Self::FileDiff => "icons/file-diff.svg",
@@ -101,6 +104,7 @@ impl IconName {
             Self::AgentConfig,
             Self::SkillPackages,
             Self::Lineups,
+            Self::Triggers,
             Self::Chevron,
             Self::File,
             Self::FileDiff,
@@ -230,7 +234,7 @@ mod tests {
             };
             assert!(svg.contains(&format!("stroke-width=\"{stroke}\"")));
         }
-        assert_eq!(assets.list("icons").expect("list").len(), 24);
+        assert_eq!(assets.list("icons").expect("list").len(), 25);
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod display;
 #[cfg(unix)]
 mod github;
 mod guards;
+mod heartbeats;
 mod history;
 mod lineups;
 mod lists;
@@ -56,6 +57,29 @@ struct SessionTestHarness {
     head_intervals: Option<(Duration, Duration)>,
 }
 
+fn test_paths(home: &Path) -> anyhow::Result<DaemonPaths> {
+    Ok(DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.to_path_buf()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
+    })?)
+}
+
+fn init_test_store(paths: &DaemonPaths) -> anyhow::Result<()> {
+    init_store(paths.store_root())?;
+    save_local_settings(
+        paths,
+        &LocalSettings {
+            machine: MachineName::new("sessions-test")?,
+            remote: None,
+            role: None,
+        },
+    )?;
+    Ok(())
+}
+
 impl SessionTestHarness {
     async fn start() -> anyhow::Result<Self> {
         let tmp = TempDir::new()?;
@@ -67,7 +91,9 @@ impl SessionTestHarness {
         F: FnOnce(&Path) -> anyhow::Result<()>,
     {
         let tmp = TempDir::new()?;
-        Self::start_with_options_and_setup(tmp, true, None, None, None, None, Some(setup)).await
+        init_test_store(&test_paths(tmp.path())?)?;
+        setup(tmp.path())?;
+        Self::start_in(tmp, false).await
     }
 
     async fn start_with_head_intervals(
@@ -82,6 +108,7 @@ impl SessionTestHarness {
             None,
             None,
             Some((head_interval, folder_interval)),
+            None,
         )
         .await
     }
@@ -90,7 +117,7 @@ impl SessionTestHarness {
         let tmp = self.tmp;
         let head_intervals = self.head_intervals;
         self.handle.shutdown().await;
-        Self::start_with_options(tmp, false, None, None, None, head_intervals).await
+        Self::start_with_options(tmp, false, None, None, None, head_intervals, None).await
     }
 
     async fn start_in(tmp: TempDir, init: bool) -> anyhow::Result<Self> {
@@ -102,7 +129,7 @@ impl SessionTestHarness {
         init: bool,
         api: Option<SocketAddr>,
     ) -> anyhow::Result<Self> {
-        Self::start_with_options(tmp, init, api, None, None, None).await
+        Self::start_with_options(tmp, init, api, None, None, None, None).await
     }
 
     #[cfg(unix)]
@@ -113,7 +140,7 @@ impl SessionTestHarness {
         merge_ms: Option<u64>,
         timer_ms: Option<u64>,
     ) -> anyhow::Result<Self> {
-        Self::start_with_options(tmp, init, api, merge_ms, timer_ms, None).await
+        Self::start_with_options(tmp, init, api, merge_ms, timer_ms, None, None).await
     }
 
     async fn start_with_options(
@@ -123,56 +150,12 @@ impl SessionTestHarness {
         merge_ms: Option<u64>,
         timer_ms: Option<u64>,
         head_intervals: Option<(Duration, Duration)>,
+        clock: Option<tokio::sync::watch::Receiver<i64>>,
     ) -> anyhow::Result<Self> {
-        Self::start_with_options_and_setup(
-            tmp,
-            init,
-            api,
-            merge_ms,
-            timer_ms,
-            head_intervals,
-            Option::<fn(&Path) -> anyhow::Result<()>>::None,
-        )
-        .await
-    }
-
-    async fn start_with_options_and_setup<F>(
-        tmp: TempDir,
-        init: bool,
-        api: Option<SocketAddr>,
-        merge_ms: Option<u64>,
-        timer_ms: Option<u64>,
-        head_intervals: Option<(Duration, Duration)>,
-        setup: Option<F>,
-    ) -> anyhow::Result<Self>
-    where
-        F: FnOnce(&Path) -> anyhow::Result<()>,
-    {
-        let overrides = PathOverrides {
-            home_dir: Some(tmp.path().to_path_buf()),
-            store_dir: Some(tmp.path().join(".zaino")),
-            config_dir: Some(tmp.path().join("config")),
-            data_dir: Some(tmp.path().join("data")),
-            ..PathOverrides::default()
-        };
-        let paths = DaemonPaths::resolve(&overrides)?;
+        let paths = test_paths(tmp.path())?;
         if init {
-            init_store(paths.store_root())?;
-            save_local_settings(
-                &paths,
-                &LocalSettings {
-                    machine: MachineName::new("sessions-test")?,
-                    remote: None,
-                    role: None,
-                },
-            )?;
+            init_test_store(&paths)?;
         }
-        let paths = if let Some(setup) = setup {
-            setup(tmp.path())?;
-            DaemonPaths::resolve(&overrides)?
-        } else {
-            paths
-        };
 
         let serve_config = ServeConfig {
             paths,
@@ -180,7 +163,9 @@ impl SessionTestHarness {
             env_role: None,
             shutdown: CancellationToken::new(),
         };
-        let handle = if let Some((head, folder)) = head_intervals {
+        let handle = if let Some(clock) = clock {
+            zaino_daemon::start_server_with_clock(serve_config, clock).await?
+        } else if let Some((head, folder)) = head_intervals {
             zaino_daemon::start_server_with_head_intervals(serve_config, head, folder).await?
         } else {
             zaino_daemon::start_server_for_github_test_with_timers(
@@ -1850,7 +1835,14 @@ async fn start_fake_with_args(
     scenario: &str,
     args: Vec<String>,
 ) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
-    let harness = SessionTestHarness::start().await?;
+    create_fake(SessionTestHarness::start().await?, scenario, args).await
+}
+
+async fn create_fake(
+    harness: SessionTestHarness,
+    scenario: &str,
+    args: Vec<String>,
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
     register_fake_harness(&harness.handle, scenario, None, args);
     let repo_dir = harness.tmp.path().join("repo");
     init_git_repo(&repo_dir)?;

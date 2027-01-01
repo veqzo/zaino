@@ -272,6 +272,7 @@ impl ZainoShell {
                 self.activate_sidebar(SidebarItem::SkillPackages, window, cx);
             }
             PaletteAction::Lineups => self.activate_sidebar(SidebarItem::Lineups, window, cx),
+            PaletteAction::Triggers => self.activate_sidebar(SidebarItem::Triggers, window, cx),
             PaletteAction::Settings => self.activate_sidebar(SidebarItem::Settings, window, cx),
             PaletteAction::AddDaemon => {
                 self.activate_sidebar(SidebarItem::Settings, window, cx);

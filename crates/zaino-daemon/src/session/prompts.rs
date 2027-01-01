@@ -28,27 +28,37 @@ pub(super) enum PromptSource {
         prompt_id: Option<zaino_protocol::PromptId>,
         queued: Option<Arc<QueuedPrompt>>,
     },
-    Parent,
+    Parent(Option<super::Run>),
+    Wake(super::Run),
     /// Intentionally non-forwarding: limits how far untrusted child text travels
     /// up the session tree and prevents parent-child reply loops.
     Child {
         session_id: String,
         turn: u64,
+        run: Option<super::Run>,
     },
 }
 
 impl PromptSource {
+    fn run(&self) -> Option<&super::Run> {
+        match self {
+            PromptSource::Wake(run) => Some(run),
+            PromptSource::Parent(run) | PromptSource::Child { run, .. } => run.as_ref(),
+            PromptSource::Client { .. } => None,
+        }
+    }
+
     fn prompt_id(&self) -> Option<&zaino_protocol::PromptId> {
         match self {
             Self::Client { prompt_id, .. } => prompt_id.as_ref(),
-            Self::Child { .. } | Self::Parent => None,
+            Self::Child { .. } | Self::Parent(_) | Self::Wake(_) => None,
         }
     }
 
     fn attachments(&self) -> &[PromptAttachment] {
         match self {
             Self::Client { attachments, .. } => attachments,
-            Self::Child { .. } | Self::Parent => &[],
+            Self::Child { .. } | Self::Parent(_) | Self::Wake(_) => &[],
         }
     }
 }
@@ -87,7 +97,9 @@ fn prompt_submitted_event(
     paths: &mut Vec<PromptResource>,
 ) -> SessionEventKind {
     match source {
-        PromptSource::Child { session_id, turn } => SessionEventKind::ChildResultSubmitted {
+        PromptSource::Child {
+            session_id, turn, ..
+        } => SessionEventKind::ChildResultSubmitted {
             session_id,
             turn,
             text: text.to_owned(),
@@ -104,7 +116,7 @@ fn prompt_submitted_event(
                 prompt_id,
             }
         }
-        PromptSource::Parent => SessionEventKind::PromptSubmitted {
+        PromptSource::Parent(_) | PromptSource::Wake(_) => SessionEventKind::PromptSubmitted {
             text: text.to_owned(),
             prompt_id: None,
         },
@@ -153,6 +165,8 @@ impl PromptCompletion {
         result_ready: &tokio::sync::Notify,
     ) {
         let Self { turn_id, forward } = self;
+        let _lifecycle = entry_bg.lifecycle.lock().await;
+        SessionManager::restore_after_turn(entry_bg, turn_id).await;
         let mut guard = entry_bg.record.lock().await;
         if guard.dto.archived
             || guard.dto.state == SessionStateKind::Error
@@ -167,7 +181,14 @@ impl PromptCompletion {
             Ok(stop_reason) => {
                 if forward && stop_reason != "cancelled" {
                     let seq = guard.dto.latest_seq + 1;
-                    guard.pending_results.push_back(seq);
+                    let receipt = match &guard.unattended {
+                        Some(context) => super::PendingResult::Unattended {
+                            seq,
+                            run: context.run.clone(),
+                        },
+                        None => super::PendingResult::Interactive(seq),
+                    };
+                    guard.pending_results.push_back(receipt);
                 }
                 let completed = SessionEventKind::TurnCompleted { stop_reason };
                 let progress_changed = progress::reduce(&mut guard.dto.progress, &completed);
@@ -202,10 +223,9 @@ impl PromptCompletion {
                         },
                         _ => None,
                     };
-                    if let Some(limit) = limit
-                        && let Some(harness) = guard.harness
-                    {
-                        usage.observe_limit(harness, limit).await;
+                    if let (Some(limit), Some(harness)) = (limit, guard.harness) {
+                        let run = guard.limit_origin(notifications);
+                        usage.turn_limit(harness, limit, run).await;
                     }
                     set_state(
                         &mut guard,
@@ -278,6 +298,7 @@ impl SessionManager {
                 return Ok(record.dto.clone());
             }
             if !paths.is_empty()
+                || record.unattended.is_some()
                 || record.dto.archived
                 || record
                     .active_turn
@@ -388,12 +409,39 @@ impl SessionManager {
         .await
     }
 
-    pub(crate) async fn agent_prompt(
-        self: &Arc<Self>,
-        session_id: &str,
-        text: String,
-    ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, PromptSource::Parent).await
+    fn record_prompt(
+        &self,
+        guard: &mut super::SessionRecord,
+        source: PromptSource,
+        text: &str,
+        paths: &mut Vec<PromptResource>,
+    ) -> Result<(), SessionError> {
+        let first_prompt = is_first_prompt(&source, guard);
+        let binding = if first_prompt {
+            let remote = self.workspaces.github_remote(&guard.dto.workspace_id)?;
+            progress::ticket_binding(
+                text,
+                remote.as_ref().map(|r| r.repository.as_str()),
+                zaino_protocol::BindingSource::FirstPrompt,
+            )
+        } else {
+            None
+        };
+        let changed = apply_prompt_binding(guard, binding);
+        let event = prompt_submitted_event(source, text, paths);
+        record_and_emit(guard, &self.notifications, event);
+        if changed {
+            self.ticket_bindings_changed.notify_one();
+            let progress = guard.dto.progress.clone().unwrap_or_default();
+            record_and_emit(
+                guard,
+                &self.notifications,
+                SessionEventKind::ProgressChanged { progress },
+            );
+        }
+        guard.queue.pop_front();
+
+        Ok(())
     }
 
     pub(super) async fn submit(
@@ -402,6 +450,18 @@ impl SessionManager {
         text: String,
         source: PromptSource,
     ) -> Result<SessionDto, SessionError> {
+        self.submit_inner(session_id, text, source, None)
+            .await
+            .map(|(dto, _)| dto)
+    }
+
+    pub(super) async fn submit_inner(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        source: PromptSource,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<(SessionDto, Option<tokio::task::JoinHandle<bool>>), SessionError> {
         let entry = self.lookup(session_id).await?;
         let prompt_id = source.prompt_id();
         // A damaged log or a missing folder refuses the prompt before a Harness starts.
@@ -411,17 +471,22 @@ impl SessionManager {
             if let Some(id) = prompt_id
                 && guard.history.seen_prompt_id(id)
             {
-                return Ok(guard.dto.clone());
+                return Ok((guard.dto.clone(), None));
             }
             guard.dto.workspace_id.clone()
         };
         self.require_folder(&workspace_id).await?;
-        let forward = matches!(source, PromptSource::Parent);
+        let forward = matches!(source, PromptSource::Parent(_));
+        let run = source.run();
         let attachment = entry.verify_attachment(source.attachments(), true).await?;
         let mut paths = Vec::new();
         let mut retried = false;
         let (dto_snapshot, turn_id, acp, agent_session_id) = loop {
-            let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
+            let _lifecycle = entry.lifecycle.lock().await;
+            let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry, run).await?;
+            let mode = self
+                .prepare_mode(&entry, &acp, &agent_session_id, run)
+                .await?;
             #[cfg(any(test, feature = "test-support"))]
             if let Err(err) = wait_for_test_admission_gate(self.paths.data_dir()).await {
                 tracing::warn!(?err, "Session admission test gate failed");
@@ -430,7 +495,7 @@ impl SessionManager {
             if let Some(id) = prompt_id
                 && guard.history.seen_prompt_id(id)
             {
-                return Ok(guard.dto.clone());
+                return Ok((guard.dto.clone(), None));
             }
             check_admission(&guard.dto, session_id)?;
             check_queue(&guard, &source, session_id)?;
@@ -451,30 +516,8 @@ impl SessionManager {
                 continue;
             }
 
-            let first_prompt = is_first_prompt(&source, &guard);
-            let binding = if first_prompt {
-                let remote = self.workspaces.github_remote(&guard.dto.workspace_id)?;
-                progress::ticket_binding(
-                    &text,
-                    remote.as_ref().map(|r| r.repository.as_str()),
-                    zaino_protocol::BindingSource::FirstPrompt,
-                )
-            } else {
-                None
-            };
-            let changed = apply_prompt_binding(&mut guard, binding);
-            let event = prompt_submitted_event(source, &text, &mut paths);
-            record_and_emit(&mut guard, &self.notifications, event);
-            if changed {
-                self.ticket_bindings_changed.notify_one();
-                let progress = guard.dto.progress.clone().unwrap_or_default();
-                record_and_emit(
-                    &mut guard,
-                    &self.notifications,
-                    SessionEventKind::ProgressChanged { progress },
-                );
-            }
-            guard.queue.pop_front();
+            self.verify_prompt_mode(&mut guard, mode, run.is_some())?;
+            self.record_prompt(&mut guard, source, &text, &mut paths)?;
             let turn_id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
             guard.active_turn = Some(ActiveTurn {
                 id: turn_id,
@@ -496,19 +539,22 @@ impl SessionManager {
         let entry_bg = Arc::clone(&entry);
         let manager = Arc::downgrade(self);
         let usage = self.usage.clone();
-        tokio::spawn(async move {
-            let result = acp
-                .prompt(&agent_session_id, &text, &paths, attachment)
-                .await;
+        let task = tokio::spawn(async move {
+            let prompt = acp.prompt(&agent_session_id, &text, &paths, attachment);
+            let (result, cancelled) =
+                super::turns::await_prompt(prompt, cancel, &manager, &entry_bg, turn_id).await;
+
             PromptCompletion { turn_id, forward }
                 .publish(result, &entry_bg, &notifications, &usage, &result_ready)
                 .await;
+
             if let Some(manager) = manager.upgrade() {
                 manager.drain_queue(entry_bg);
             }
+            cancelled
         });
 
-        Ok(dto_snapshot)
+        Ok((dto_snapshot, Some(task)))
     }
 
     pub(super) fn fail_queued_prompt(&self, record: &mut super::SessionRecord) {
@@ -566,12 +612,12 @@ impl SessionManager {
         self: &Arc<Self>,
         session_id: &str,
         entry: &Arc<SessionEntry>,
+        run: Option<&super::Run>,
     ) -> Result<(Arc<AcpClient>, String), SessionError> {
-        let _lifecycle = entry.lifecycle.lock().await;
         let (harness_id, cwd, agent_session_id, role, enabled) = {
-            let guard = entry.record.lock().await;
+            let mut guard = entry.record.lock().await;
             check_admission(&guard.dto, session_id)?;
-
+            Self::admit_permissions(&mut guard, run)?;
             let Some(agent_session_id) = guard.agent_session_id.clone() else {
                 return Err(SessionError::ReadOnly {
                     id: session_id.to_owned(),
@@ -696,7 +742,10 @@ fn stored_selections(guard: &super::SessionRecord) -> Vec<(SelectionKind, String
     if let Some(selection) = &guard.dto.model {
         stored.push((SelectionKind::Model, selection.current_id.clone()));
     }
-    if let Some(selection) = &guard.dto.mode {
+    // A pending restore must go through strict prompt admission, not best-effort resume.
+    if guard.restore_mode.is_none()
+        && let Some(selection) = &guard.dto.mode
+    {
         stored.push((SelectionKind::Mode, selection.current_id.clone()));
     }
     stored

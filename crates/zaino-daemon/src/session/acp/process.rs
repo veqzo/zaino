@@ -403,6 +403,7 @@ impl AcpClient {
         spec: &AcpLaunchSpec,
         cwd: &Path,
         secrets: Option<zaino_config::SecretMap>,
+        authorization: Option<&str>,
         harness: Option<Harness>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpIncoming>), AcpError> {
         // Resolve command scripts ourselves: Windows lookup uses PATHEXT, and `Command`
@@ -471,7 +472,15 @@ impl AcpClient {
             })?;
         let stderr = child.stderr.take().ok_or(AcpError::MissingPipe)?;
         let process = AcpProcess::new(child);
-        let stderr = stderr::Tail::start(stderr, secrets.clone(), &spec.env);
+        // Keep overrides separate so shadowed config values remain protected.
+        let mut launch = zaino_config::SecretMap::from_map(spec.env.clone());
+        if let Some(token) = authorization
+            .and_then(|auth| auth.strip_prefix("Bearer "))
+            .filter(|token| !token.is_empty())
+        {
+            launch.insert_env("ZAINO_SESSION_MCP_TOKEN".to_owned(), token.to_owned());
+        }
+        let stderr = stderr::Tail::start(stderr, secrets.clone(), launch.clone());
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -491,7 +500,6 @@ impl AcpClient {
         let (in_tx, in_rx) = mpsc::unbounded_channel::<AcpIncoming>();
         let incoming = in_tx.clone();
         let reader_pending = Arc::clone(&pending);
-        let launch = zaino_config::SecretMap::from_map(spec.env.clone());
 
         let input_limit = harness.and_then(Harness::acp_input_limit);
         let reply_outbound = out_tx.clone();

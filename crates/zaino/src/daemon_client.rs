@@ -39,6 +39,48 @@ pub enum RtkAction {
     /// Add Store hooks.
     Wire,
 }
+
+/// Trigger kind managed by the Daemon trigger engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TriggerKind {
+    /// Existing Session wake-up rule.
+    Heartbeat,
+    /// New Session in a managed worktree.
+    Schedule,
+    /// Batched GitHub PR review and check wake-ups.
+    PrWatch,
+}
+
+impl TriggerKind {
+    /// Human-readable plural heading for the trigger kind.
+    pub const fn heading(self) -> &'static str {
+        match self {
+            Self::Heartbeat => "Heartbeats",
+            Self::Schedule => "Schedules",
+            Self::PrWatch => "PR Watches",
+        }
+    }
+
+    /// Human-readable singular label for the trigger kind.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Heartbeat => "Heartbeat",
+            Self::Schedule => "Schedule",
+            Self::PrWatch => "PR Watch",
+        }
+    }
+}
+
+/// Lifecycle action on an existing trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerAction {
+    /// Pause delivery until manually resumed.
+    Pause,
+    /// Resume a paused trigger.
+    Resume,
+    /// Delete the trigger permanently.
+    Delete,
+}
 use zaino_protocol::{UsageGetResult, UsageRefreshParams};
 
 use zaino_protocol::{LineupActivateParams, LineupListResult, LineupUpdateParams};
@@ -100,6 +142,8 @@ pub enum DaemonNotification {
     ScriptOutput(zaino_protocol::ScriptOutputNotification),
     /// A Workspace's file-completion watch entered degraded mode (`complete.paths.degraded`).
     CompletePathsDegraded(CompletePathsDegradedNotification),
+    /// A Heartbeat, Schedule, or PR Watch was created (`trigger.created`).
+    TriggerCreated(zaino_protocol::TriggerCreatedNotification),
     /// The WebSocket transport closed; the Client must enter the offline state.
     ConnectionClosed {
         /// Reason for the close (never contains auth tokens).
@@ -159,6 +203,9 @@ pub enum DaemonClientError {
     /// The Daemon could not prove possession of the shared token.
     #[error("Daemon authentication failed: missing or invalid proof")]
     InvalidDaemonProof,
+    /// The Relay handshake requires manual recovery.
+    #[error("{0}")]
+    RelayRefused(&'static str),
     /// The Daemon returned an unsupported protocol version.
     #[error("incompatible protocol versions: Client {expected}, Daemon {received}")]
     IncompatibleProtocolVersion {
@@ -459,6 +506,48 @@ pub trait DaemonClient: Send + Sync {
 
     /// Reports the Sessions listed or subscribed by this Client via `session.progress.shown`.
     fn session_progress_shown(&self, params: ShownSessionsParams) -> ClientFuture<'_, ()>;
+
+    /// Lists Heartbeats via `heartbeat.list`.
+    fn heartbeat_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::Heartbeat>>;
+
+    /// Creates a Heartbeat via `heartbeat.create`.
+    fn heartbeat_create(
+        &self,
+        params: zaino_protocol::HeartbeatCreate,
+    ) -> ClientFuture<'_, zaino_protocol::Heartbeat>;
+
+    /// Lists Schedules via `schedule.list`.
+    fn schedule_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::Schedule>>;
+
+    /// Creates a Schedule via `schedule.create`.
+    fn schedule_create(
+        &self,
+        params: zaino_protocol::ScheduleCreate,
+    ) -> ClientFuture<'_, zaino_protocol::Schedule>;
+
+    /// Lists PR Watches via `pr_watch.list`.
+    fn pr_watch_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::PrWatch>>;
+
+    /// Creates a PR Watch via `pr_watch.create`.
+    fn pr_watch_create(
+        &self,
+        params: zaino_protocol::PrWatchCreate,
+    ) -> ClientFuture<'_, zaino_protocol::PrWatch>;
+
+    /// Runs pause, resume, or delete on a trigger.
+    fn trigger_action(
+        &self,
+        kind: TriggerKind,
+        id: String,
+        action: TriggerAction,
+    ) -> ClientFuture<'_, ()>;
+
+    /// Reads the run history for a trigger.
+    fn trigger_history(
+        &self,
+        kind: TriggerKind,
+        id: String,
+    ) -> ClientFuture<'_, Vec<zaino_protocol::HeartbeatRun>>;
 
     /// Subscribes to live server-push notifications (`config.changed`, etc.).
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification>;

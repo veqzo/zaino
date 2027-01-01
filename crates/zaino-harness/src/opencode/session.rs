@@ -301,13 +301,29 @@ fn plan(
     })
 }
 
-pub(super) fn limit_signal(_: i64, update: &Value) -> Option<crate::LimitSignal> {
-    let retry = &update["_meta"]["opencode/retry"];
-    let error = &retry["error"];
-    (error["type"] == "provider.rate-limit" || error["status"] == 429 || retry["status"] == 429)
-        .then(|| crate::LimitSignal {
-            window: None,
-            resets_at_epoch_seconds: None,
-            observed_at_epoch_ms: crate::usage::unix_epoch_ms(),
-        })
+pub(super) fn normalize_acp_update(update: &mut Value) {
+    if update["_meta"]["opencode/retry"].is_object() && update["content"].is_null() {
+        update["sessionUpdate"] = json!("agent_message_chunk");
+        update["content"] = json!({"type":"text", "text":"Retrying…\n"});
+    }
+}
+
+fn is_limit(error: &Value) -> bool {
+    error["status"] == 429
+        || matches!(
+            error["type"].as_str(),
+            Some("provider.rate-limit" | "provider.quota")
+        )
+}
+
+pub(super) fn limit_signal(code: i64, data: &Value) -> Option<crate::LimitSignal> {
+    let retry = &data["_meta"]["opencode/retry"];
+    (is_limit(retry)
+        || is_limit(&retry["error"])
+        || (code != 0 && (is_limit(data) || is_limit(&data["error"]))))
+    .then(|| crate::LimitSignal {
+        window: None,
+        resets_at_epoch_seconds: None,
+        observed_at_epoch_ms: crate::usage::unix_epoch_ms(),
+    })
 }

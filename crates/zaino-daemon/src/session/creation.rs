@@ -24,7 +24,8 @@ impl SessionManager {
             () = signals.stop.cancelled() => return Err(SessionError::StartCancelled),
             guard = self.workspaces.lifecycle.read() => guard,
         };
-        self.create_with_parent(params, None, None, &signals).await
+        self.create_with_parent(params, None, None, None, &signals)
+            .await
     }
 
     async fn select_lineup(
@@ -115,6 +116,7 @@ impl SessionManager {
         mut params: SessionCreateParams,
         parent_id: Option<String>,
         slot: Option<ChildSlotGuard>,
+        run: Option<super::Run>,
         signals: &StartSignals,
     ) -> Result<SessionDto, SessionError> {
         let stop = &signals.stop;
@@ -191,6 +193,8 @@ impl SessionManager {
         let mut record = SessionRecord {
             harness,
             parent_id,
+            unattended: run.map(super::Unattended::new),
+            restore_mode: None,
             pending_results: std::collections::VecDeque::new(),
             login_mode: launch.login_mode,
             orchestration: launch.orchestration,

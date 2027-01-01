@@ -196,6 +196,7 @@ pub(crate) fn workspace_script(
     cwd: &str,
     name: &str,
     text: &str,
+    propose: bool,
 ) -> Result<bool, GenerateError> {
     let id = workspace_script_id(cwd, name, text);
     let _lock = lock_record(paths)?;
@@ -205,6 +206,9 @@ pub(crate) fn workspace_script(
     });
     if record.approved.contains(&id) {
         return Ok(true);
+    }
+    if !propose {
+        return Ok(false);
     }
     let (secrets, _) = super::load_secrets(paths)?;
     let preview = secrets.redact_approval(text);

@@ -5,6 +5,12 @@ pub enum Error {
     /// Invalid endpoint, registration, pairing or route state.
     #[error("{0}")]
     Protocol(&'static str),
+    /// The Daemon has no available Client routes.
+    #[error("daemon busy")]
+    Busy,
+    /// A failed key check or a rejected Client requires manual recovery.
+    #[error("{0}")]
+    Refused(&'static str),
     /// Socket I/O failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -58,6 +64,7 @@ pub use client::{Client, Pairing, open, validate_endpoint, validate_url};
 use futures_util::{SinkExt, StreamExt};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls as _; // Enable the ring provider for standalone WSS connections.
+use socket::Controls;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -228,7 +235,11 @@ async fn connect(
             ))
             .await?;
     }
-    let client = u64::from_be_bytes(binary(&mut socket).await?.as_slice().try_into()?);
+    let reply = binary(&mut socket).await?;
+    if reply == b"daemon busy" {
+        return Err(Error::Busy);
+    }
+    let client = u64::from_be_bytes(reply.as_slice().try_into()?);
     Ok(Connection {
         socket,
         id,
@@ -382,6 +393,7 @@ impl Reports {
 
 fn reason(error: &Error) -> &'static str {
     match error {
+        Error::Busy => "daemon busy",
         Error::Protocol(message) => message,
         Error::Timeout(_) => "deadline exceeded",
         _ => "transport or registration failure",
@@ -510,30 +522,36 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
     let mut closing = None;
     let (lifetime, removed) = tokio::sync::oneshot::channel();
     {
-        let mut map = routes.peers.lock().await;
-
+        let mut map = if client == 0 {
+            timeout(DEADLINE, routes.sockets.claim(id, &routes.peers)).await?
+        } else {
+            routes.peers.lock().await
+        };
         ensure!(!map.contains_key(&(id, client)));
         let (burst, marker) = if client == 0 {
-            ensure!(
-                !routes.sockets.has_clients(id).await,
-                "previous daemon disconnecting"
-            );
             (Arc::new(Semaphore::new(24 * 1024 * 1024)), None)
         } else {
-            // Every exit must discard unsent bytes before Detached. If the OS
-            // cannot guarantee that, refuse this Client before announcing it.
-            socket.get_ref().0.get_ref().set_zero_linger()?;
-            ensure!(
-                map.keys()
-                    .filter(|(peer, address)| *peer == id && *address != 0)
-                    .count()
-                    < 64,
-                "daemon busy"
-            );
             let owner = map.get(&(id, 0)).ok_or(Error::Protocol("unknown daemon"))?;
             let daemon = &owner.tx;
             // Attached, one upload marker, Detached, and the receiver's spare.
-            ensure!(daemon.capacity() >= 4, "daemon busy");
+            if daemon.capacity() < 4
+                || map
+                    .keys()
+                    .filter(|(peer, address)| *peer == id && *address != 0)
+                    .count()
+                    >= 64
+            {
+                drop(map);
+                // Zero linger would discard the refusal before the Client reads it.
+                timeout(
+                    DEADLINE,
+                    socket.send(Message::binary(b"daemon busy".to_vec())),
+                )
+                .await??;
+                return Err(Error::Busy);
+            }
+            // Every exit must discard unsent bytes before Detached.
+            socket.get_ref().0.get_ref().set_zero_linger()?;
             let marker = daemon
                 .clone()
                 .try_reserve_owned()
@@ -576,32 +594,16 @@ async fn handle((mut socket, id, client): Registered, routes: Routes) -> Result<
             .await;
         return result;
     }
-    let result = forward(&mut socket, &routes, id, client, &mut rx).await;
+    let result = tokio::select! {
+        biased;
+        _ = removed => Ok(()),
+        result = forward(&mut socket, &routes, id, client, &mut rx) => result,
+    };
+    drop(socket);
     let mut peers = routes.peers.lock().await;
     routes.sockets.disconnect(id).await;
     peers.retain(|(peer, _), _| *peer != id);
     result
-}
-
-#[derive(Default)]
-struct Controls {
-    window: Option<Instant>,
-    count: usize,
-}
-
-impl Controls {
-    fn record(&mut self) -> Result<()> {
-        if self
-            .window
-            .is_none_or(|start| start.elapsed() >= Duration::from_secs(1))
-        {
-            self.window = Some(Instant::now());
-            self.count = 0;
-        }
-        self.count += 1;
-        ensure!(self.count <= 256, "control rate exceeded");
-        Ok(())
-    }
 }
 
 async fn forward(
@@ -620,18 +622,32 @@ async fn forward(
     socket
         .send(Message::binary(client.to_be_bytes().to_vec()))
         .await?;
+    let mut flushing = false;
+    let mut deadline = last_read;
     while !rx.is_closed() {
         tokio::select! {
             () = tokio::time::sleep_until(last_read + IDLE) => return Err(Error::Protocol("idle route")),
-            _ = ping.tick() => timeout(DEADLINE, socket.send(Message::Ping(tokio_tungstenite::tungstenite::Bytes::new()))).await??,
-            Some(out) = rx.recv() => if let Some(message) = out.message(routes,id).await { timeout(DEADLINE, socket.send(message)).await??; },
+            () = tokio::time::sleep_until(deadline), if flushing => return Err(Error::Protocol("write deadline exceeded")),
+            _ = ping.tick(), if !flushing => {
+                socket.feed(Message::Ping(tokio_tungstenite::tungstenite::Bytes::new())).await?;
+                flushing = true;
+                deadline = Instant::now() + DEADLINE;
+            }
+            Some(out) = rx.recv(), if !flushing => if let Some(message) = out.message(routes,id).await {
+                socket.feed(message).await?;
+                flushing = true;
+                deadline = Instant::now() + DEADLINE;
+            },
             () = tokio::time::sleep_until(window + Duration::from_secs(1)), if client == 0 && count >= 512 => {
                 window = Instant::now();
                 count = 0;
             }
-            incoming = socket.next(), if client != 0 || count < 512 => {
+            progress = socket::progress(socket, flushing, client != 0 || count < 512) => {
+                let socket::Progress::Incoming(msg) = progress? else {
+                    flushing = false;
+                    continue;
+                };
                 last_read = Instant::now();
-                let msg = incoming.ok_or(Error::Protocol("closed"))??;
                 if let Message::Ping(payload) | Message::Pong(payload) = &msg {
                     controls.record()?;
                     // Masked control frames have a two-byte header and a four-byte mask.

@@ -91,6 +91,43 @@ fn last_result(events: &[SessionEventEnvelope]) -> Option<String> {
 }
 
 impl SessionManager {
+    pub(crate) async fn session_root(&self, id: &str) -> Option<String> {
+        let mut current = id.to_owned();
+        for _ in 0..=MAX_DEPTH {
+            let entry = self.lookup(&current).await.ok()?;
+            let Some(parent) = entry.record.lock().await.parent_id.clone() else {
+                return Some(current);
+            };
+            current = parent;
+        }
+        None
+    }
+
+    pub(super) async fn session_tree(&self, session_id: &str) -> Vec<String> {
+        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        let mut children = HashMap::<String, Vec<String>>::new();
+        for entry in entries {
+            let record = entry.record.lock().await;
+            if !record.dto.archived
+                && let Some(parent) = &record.parent_id
+            {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(record.dto.id.clone());
+            }
+        }
+        let mut tree = vec![session_id.to_owned()];
+        let mut index = 0;
+        while index < tree.len() {
+            if let Some(ids) = children.remove(&tree[index]) {
+                tree.extend(ids);
+            }
+            index += 1;
+        }
+        tree
+    }
+
     pub(super) fn release_child_slot(&self, id: u64) {
         self.reserved_children
             .lock()
@@ -150,7 +187,10 @@ impl SessionManager {
 
     /// One consumer serializes deliveries. If a parent is busy, its turn
     /// completion wakes this loop again. Never hold both Session locks.
-    pub(crate) async fn forward_results(self: Arc<Self>) {
+    pub(crate) async fn forward_results(
+        self: Arc<Self>,
+        result_mode: impl AsyncFn(&super::Run) -> Option<String>,
+    ) {
         if self.wait_loaded().await.is_err() {
             return;
         }
@@ -159,16 +199,24 @@ impl SessionManager {
             self.result_ready.notified().await;
             let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
             for entry in entries {
-                self.forward_next_result(&entry).await;
+                self.forward_next_result(&entry, &result_mode).await;
             }
         }
     }
 
-    async fn forward_next_result(self: &Arc<Self>, entry: &super::SessionEntry) {
-        let (parent, session_id, turn, message) = {
+    async fn forward_next_result(
+        self: &Arc<Self>,
+        entry: &super::SessionEntry,
+        result_mode: &impl AsyncFn(&super::Run) -> Option<String>,
+    ) {
+        let (parent, session_id, turn, message, mut run) = {
             let mut guard = entry.record.lock().await;
-            let Some(seq) = guard.pending_results.front().copied() else {
+            let Some(receipt) = guard.pending_results.front().cloned() else {
                 return;
+            };
+            let (seq, run) = match receipt {
+                super::PendingResult::Interactive(seq) => (seq, None),
+                super::PendingResult::Unattended { seq, run } => (seq, Some(run)),
             };
             let Some(parent) = guard.parent_id.clone() else {
                 return;
@@ -190,6 +238,7 @@ impl SessionManager {
                 guard.dto.id.clone(),
                 seq,
                 child_result(&guard.dto.id, seq, &text),
+                run,
             )
         };
         // A restart may fall between recording the parent's message
@@ -223,12 +272,28 @@ impl SessionManager {
             }
         };
         if !delivered {
+            if let Some(origin) = &mut run {
+                origin.mode = result_mode(origin).await;
+            }
             match self
-                .submit(&parent, message, PromptSource::Child { session_id, turn })
+                .submit(
+                    &parent,
+                    message,
+                    PromptSource::Child {
+                        session_id,
+                        turn,
+                        run,
+                    },
+                )
                 .await
             {
                 // A terminal refusal retires the pending turn just like delivery.
-                Ok(_) | Err(SessionError::Archived { .. } | SessionError::ReadOnly { .. }) => {}
+                Ok(_)
+                | Err(
+                    SessionError::Archived { .. }
+                    | SessionError::ReadOnly { .. }
+                    | SessionError::UnattendedRefused(_),
+                ) => {}
                 Err(SessionError::Busy { .. }) => return,
                 Err(_) => {
                     tracing::warn!(%parent,"cannot deliver Session result");
@@ -382,6 +447,7 @@ impl SessionManager {
         authorization: &str,
     ) -> Option<(
         SessionDto,
+        Option<super::Run>,
         Arc<tokio::sync::Semaphore>,
         tokio_util::sync::CancellationToken,
     )> {
@@ -400,6 +466,10 @@ impl SessionManager {
             {
                 return Some((
                     record.dto.clone(),
+                    record
+                        .unattended
+                        .as_ref()
+                        .map(|context| context.run.clone()),
                     entry.calls.clone(),
                     entry.cancel.clone(),
                 ));

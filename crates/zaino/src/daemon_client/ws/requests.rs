@@ -23,8 +23,9 @@ impl WsDaemonClient {
                     result?;
                     return Err(DaemonClientError::Transport { detail: "Unexpected response before pairing".into() });
                 }
-                socket = target.open(invitation) => socket.map_err(|err| DaemonClientError::Transport {
-                    detail: err.to_string(),
+                socket = target.open(invitation) => socket.map_err(|err| match err.downcast_ref::<zaino_relay::Error>() {
+                    Some(zaino_relay::Error::Refused(reason)) => DaemonClientError::RelayRefused(reason),
+                    _ => DaemonClientError::Transport { detail: err.to_string() },
                 })?,
             };
             let worker = tokio::spawn(connection::run_relay_loop(

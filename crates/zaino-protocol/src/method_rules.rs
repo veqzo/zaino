@@ -147,6 +147,15 @@ impl Method {
             | Self::PackagesRemove
             | Self::SyncRun
             | Self::SettingsUpdate
+            | Self::SchedulePause
+            | Self::PrWatchPause
+            | Self::HeartbeatPause
+            | Self::ScheduleResume
+            | Self::PrWatchResume
+            | Self::HeartbeatResume
+            | Self::ScheduleDelete
+            | Self::PrWatchDelete
+            | Self::HeartbeatDelete
             | Self::WorkspaceAdd
             | Self::WorkspaceCancelOperation
             | Self::SessionCancel
@@ -182,10 +191,19 @@ impl Method {
             | Self::SessionImageRead
             | Self::SessionProgressRefresh
             | Self::LineupList
+            | Self::ScheduleList
+            | Self::PrWatchList
+            | Self::HeartbeatList
+            | Self::ScheduleHistory
+            | Self::PrWatchHistory
+            | Self::HeartbeatHistory
             | Self::UsageGet
             | Self::UsageRefresh
             | Self::RtkStatus => MethodRule::quick(self.as_str(), RepeatRule::Read),
-            Self::RelayManage
+            Self::ScheduleCreate
+            | Self::PrWatchCreate
+            | Self::HeartbeatCreate
+            | Self::RelayManage
             | Self::SessionUpload
             | Self::WorkspaceCreateWorktree
             | Self::WorkspaceRunScript => MethodRule::quick(self.as_str(), RepeatRule::NeedsId),

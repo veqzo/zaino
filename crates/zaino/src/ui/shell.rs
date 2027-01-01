@@ -13,16 +13,17 @@ pub(crate) mod packages;
 mod palette;
 pub(crate) mod quit;
 mod reconnect;
-mod restart;
 #[cfg(all(test, debug_assertions))]
 mod scale_layout;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod screenshots;
 mod setup;
+mod stop_dialog;
 mod sync_popover;
 mod ticket_pin;
 mod ticket_popover;
 mod toast;
+pub(crate) mod triggers;
 mod usage;
 mod window_actions;
 mod workspaces;
@@ -210,6 +211,7 @@ pub struct ZainoShell {
     renders: usize,
     sidebar_focus: SidebarFocus,
     packages: Entity<SkillPackagesPage>,
+    triggers: Entity<triggers::TriggersPage>,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,
@@ -226,7 +228,7 @@ pub struct ZainoShell {
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
     restart_pending: bool,
-    restart: Option<restart::Restart>,
+    stop_dialog: Option<stop_dialog::StopDialog>,
     palette_view: gpui::Entity<palette::PaletteView>,
     context_menu_view: gpui::Entity<context_menu::ContextMenuView>,
     toast_view: gpui::Entity<toast::ToastView>,
@@ -305,41 +307,13 @@ impl ZainoShell {
     /// The page views that talk to the Daemon follow the shell connection.
     fn set_client(&mut self, client: Option<Arc<dyn DaemonClient>>, cx: &mut Context<Self>) {
         self.packages
-            .update(cx, |page, _| page.client.clone_from(&client));
+            .update(cx, |p, _| p.client.clone_from(&client));
+        self.triggers
+            .update(cx, |p, cx| p.set_client(client.clone(), cx));
         self.client = client;
         if self.notices.activation.is_some() {
             self.report_focus();
         }
-    }
-
-    fn report_focus(&self) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let focused = self.notices.active;
-        self.tokio_rt.spawn(async move {
-            if let Err(error) = client.report_focus(focused).await {
-                tracing::debug!(%error, "failed to report window focus");
-            }
-        });
-    }
-
-    fn handle_packages_event(
-        &mut self,
-        page: &Entity<SkillPackagesPage>,
-        event: &packages::PackagesEvent,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            packages::PackagesEvent::Changed => {
-                page.read(cx).model.apply_sidebar_hint(&mut self.state);
-            }
-            packages::PackagesEvent::Toast { text, is_error } => {
-                self.show_toast(text.clone(), *is_error, cx);
-            }
-            packages::PackagesEvent::OpenSkill(path) => self.state.open_store_file(path),
-        }
-        cx.notify();
     }
 
     /// Wires a connected client into the shell and every child view.
@@ -395,8 +369,10 @@ impl ZainoShell {
         } else if self.state.route == NavRoute::Workspace {
             self.state.navigate(NavRoute::default());
         }
-        if self.state.route == NavRoute::SkillPackages {
-            self.reload_skill_packages(cx);
+        match self.state.route {
+            NavRoute::SkillPackages => self.reload_skill_packages(cx),
+            NavRoute::Triggers => self.reload_triggers(cx),
+            _ => {}
         }
         if self.state.route == NavRoute::Lineups || self.usage.observed.is_some() {
             self.update_lineups(None, cx);
@@ -456,6 +432,7 @@ impl ZainoShell {
                                 shell.reset_session_streams();
                                 shell.watch_selected_session(cx);
                                 shell.load_usage(None, cx);
+                                shell.reload_triggers_if_shown(cx);
                             });
                             if updated.is_err() {
                                 break;
@@ -487,6 +464,7 @@ impl ZainoShell {
         {
             self.reload_skill_packages(cx);
         }
+        self.handle_trigger_notification(was_connected, notification, cx);
         self.sync.apply_notification(notification);
         if let DaemonNotification::ScriptOutput(output) = notification {
             let output = output.clone();
@@ -913,6 +891,7 @@ impl ZainoShell {
         if self.connection.is_connected() {
             match item {
                 SidebarItem::SkillPackages => self.reload_skill_packages(cx),
+                SidebarItem::Triggers => self.reload_triggers(cx),
                 SidebarItem::Lineups => self.update_lineups(None, cx),
                 _ => {}
             }
@@ -1159,6 +1138,7 @@ impl ZainoShell {
             NavRoute::Settings => "settings".to_owned(),
             NavRoute::Lineups => "lineups".to_owned(),
             NavRoute::SkillPackages => "packages".to_owned(),
+            NavRoute::Triggers => "triggers".to_owned(),
             NavRoute::Workspace => match self.workspace_shell.model.active() {
                 Some(Tab::Session(session)) => format!("session-{session}"),
                 Some(Tab::NewSession) => "new-session".to_owned(),
@@ -1198,6 +1178,7 @@ impl ZainoShell {
                 NavRoute::Workspace => self.render_workspace_content(window, cx, now),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
                 NavRoute::SkillPackages => cached_page(self.packages.clone()),
+                NavRoute::Triggers => cached_page(self.triggers.clone()),
             },
         };
         let island = self.island_view.clone().cached(overlay_style());
@@ -1739,7 +1720,7 @@ impl Render for ZainoShell {
             window.focus(&self.root_focus, cx);
         }
         let mut dialogs: Vec<_> = self
-            .restart_dialog(window, cx)
+            .stop_dialog(window, cx)
             .into_iter()
             .chain(daemon_dialogs)
             .chain(self.leave_dialog(window, cx))
@@ -1763,7 +1744,17 @@ impl Render for ZainoShell {
             .flex()
             .font_family(self.fonts.ui.clone())
             .text_color(colors::TEXT.to_hsla())
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.notices.last_input = Some(cx.background_executor().now());
+            }))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.notices.last_input = Some(cx.background_executor().now());
+            }))
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                this.notices.last_input = Some(cx.background_executor().now());
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.notices.last_input = Some(cx.background_executor().now());
                 let key = &event.keystroke;
                 let current = this.settings_page.read(cx).ui_scale();
                 let scale = if this

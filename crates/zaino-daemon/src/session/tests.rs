@@ -42,7 +42,10 @@ fn cancel_answers_pending_and_deferred_permissions() {
     pending.insert(
         "perm-pending".to_owned(),
         PendingPermission {
-            reply: AcpReply::test_reply(9001, tx.clone()),
+            reply: super::permissions::PermissionReply::Harness(AcpReply::test_reply(
+                9001,
+                tx.clone(),
+            )),
             options: Vec::new(),
         },
     );
@@ -465,6 +468,8 @@ fn test_session_record() -> (SessionRecord, Notifier, tempfile::TempDir) {
         login_mode: zaino_harness::LoginMode::Private,
         orchestration: false,
         parent_id: None,
+        unattended: None,
+        restore_mode: None,
         pending_results: std::collections::VecDeque::new(),
         dto,
         cwd: dir,
@@ -824,4 +829,84 @@ fn orchestration_child_result_escapes_unicode_angle_lookalikes() {
             "missing escaped tags for {left:?}/{right:?}: {result}"
         );
     }
+}
+
+#[tokio::test]
+async fn schedule_waits_for_descendant_and_delivery_receipt() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let (manager, _tmp, mut child) = persisted_fixture().await?;
+    child.parent_id = Some("sess-1".into());
+    child.dto.id = "sess-2".into();
+    child.active_turn = Some(super::ActiveTurn::default());
+    let entry = Arc::new(super::SessionEntry {
+        attachments: tokio::sync::Mutex::default(),
+        calls: Arc::new(tokio::sync::Semaphore::new(super::MAX_CALLS)),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        record: tokio::sync::Mutex::new(child),
+        lifecycle: tokio::sync::Mutex::default(),
+    });
+    manager
+        .sessions
+        .write()
+        .await
+        .insert("sess-2".into(), entry.clone());
+    let ids = manager.session_tree("sess-1").await;
+    assert_eq!(ids, ["sess-1", "sess-2"]);
+    assert_eq!(
+        manager.session_root("sess-2").await.as_deref(),
+        Some("sess-1")
+    );
+    let entries = [
+        manager.lookup(&ids[0]).await?,
+        manager.lookup(&ids[1]).await?,
+    ];
+    assert!(super::schedule::schedule_busy(&entries).await);
+    {
+        let mut record = entry.record.lock().await;
+        record.active_turn = None;
+        record
+            .pending_results
+            .push_back(super::PendingResult::Interactive(1));
+    }
+    assert!(super::schedule::schedule_busy(&entries).await);
+    entry.record.lock().await.pending_results.clear();
+    assert!(!super::schedule::schedule_busy(&entries).await);
+    entries[0].record.lock().await.dto.archived = true;
+    assert_eq!(
+        manager.session_root("sess-2").await.as_deref(),
+        Some("sess-1")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn selection_reply_denies_active_unattended_turn() -> anyhow::Result<()> {
+    let (manager, _tmp, _) = persisted_fixture().await?;
+    let manager = std::sync::Arc::new(manager);
+    let entry = manager.lookup("sess-1").await?;
+    let mut record = entry.record.lock().await;
+    record.dto.mode = Some(test_selection("default", 1, 0));
+    record.active_turn = Some(super::ActiveTurn::default());
+    let mut context = super::Unattended::new(super::Run {
+        started_at: None,
+        mode: None,
+        root: None,
+        heartbeat: "1".into(),
+        scheduled_at: 1,
+    });
+    context.required = Some("default".into());
+    record.unattended = Some(context);
+    manager
+        .apply_selection_update(
+            &entry,
+            &mut record,
+            super::acp::SelectionUpdate::Current {
+                kind: super::acp::SelectionKind::Mode,
+                requested: "plan".into(),
+                reported_before: 0,
+            },
+        )
+        .await;
+    assert!(record.unattended.as_ref().is_some_and(|c| c.denied));
+    Ok(())
 }

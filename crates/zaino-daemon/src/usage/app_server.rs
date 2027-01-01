@@ -75,10 +75,7 @@ impl UsageManager {
             let login_digest = login_file_digest(reader, self.paths.home_dir());
             state.sync_login(login_digest);
             // Do not spawn while stopped by consecutive refusals.
-            if state
-                .refused
-                .is_some_and(|(_, count)| count >= state.refusal_limit)
-            {
+            if state.stopped_by_refusals() {
                 if wait_after_refusal(
                     &shutdown,
                     &mut demand,
@@ -201,17 +198,13 @@ impl UsageManager {
                     );
                 }
                 let revision = self.revision(harness).await;
-                self.publish_failure(harness, revision).await;
-                return Err(
-                    if state
-                        .refused
-                        .is_some_and(|(_, count)| count >= state.refusal_limit)
-                    {
-                        AppServerExit::RefusedStop
-                    } else {
-                        AppServerExit::Exited { had_success: false }
-                    },
-                );
+                let stopped = state.stopped_by_refusals();
+                self.publish_stale(harness, revision, stopped).await;
+                return Err(if stopped {
+                    AppServerExit::RefusedStop
+                } else {
+                    AppServerExit::Exited { had_success: false }
+                });
             }
             Ok(Fetch::RateLimited(_) | Fetch::Failed) | Err(_) => {
                 return Err(AppServerExit::Exited { had_success: false });
@@ -249,6 +242,12 @@ impl UsageManager {
         wake: &mut watch::Receiver<u64>,
         shutdown: &CancellationToken,
     ) -> AppServerExit {
+        // The leader remains unreaped until this future returns, so its PGID cannot be reused.
+        #[cfg(unix)]
+        let _group = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .map(ProbeGroup);
         let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return AppServerExit::Exited { had_success: false };
         };
@@ -359,11 +358,9 @@ impl UsageManager {
         let outcome = classify_app_server_error(reader, error);
         state.on_usage_outcome(pass, login_digest, &outcome, Instant::now());
         let revision = self.revision(harness).await;
-        self.publish_failure(harness, revision).await;
-        if state
-            .refused
-            .is_some_and(|(_, count)| count >= state.refusal_limit)
-        {
+        let stopped = state.stopped_by_refusals();
+        self.publish_stale(harness, revision, stopped).await;
+        if stopped {
             return Err(AppServerExit::RefusedStop);
         }
         Ok(())
@@ -548,6 +545,21 @@ pub(super) fn login_file_digest(reader: &AppServerUsageReader, home: &Path) -> [
 #[cfg(not(windows))]
 type AppServerChild = tokio::process::Child;
 
+#[cfg(unix)]
+struct ProbeGroup(i32);
+
+#[cfg(unix)]
+impl Drop for ProbeGroup {
+    fn drop(&mut self) {
+        if let Err(err) = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(self.0),
+            nix::sys::signal::Signal::SIGKILL,
+        ) {
+            tracing::debug!(?err, "failed to kill Usage probe process group");
+        }
+    }
+}
+
 #[cfg(windows)]
 struct AppServerChild {
     job: win32job::Job,
@@ -591,6 +603,8 @@ async fn spawn_app_server(
         .stderr(Stdio::null());
     #[cfg(not(windows))]
     {
+        #[cfg(unix)]
+        command.process_group(0);
         command.kill_on_drop(true).spawn().ok()
     }
     #[cfg(windows)]

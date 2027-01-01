@@ -1,0 +1,230 @@
+//! Machine-local Heartbeats. All times are Unix seconds.
+use serde::{Deserialize, Serialize};
+
+/// Create operation for Heartbeats.
+pub const METHOD_HEARTBEAT_CREATE: &str = "heartbeat.create";
+/// List operation for Heartbeats.
+pub const METHOD_HEARTBEAT_LIST: &str = "heartbeat.list";
+/// Pause operation for Heartbeats.
+pub const METHOD_HEARTBEAT_PAUSE: &str = "heartbeat.pause";
+/// Resume operation for Heartbeats.
+pub const METHOD_HEARTBEAT_RESUME: &str = "heartbeat.resume";
+/// Delete operation for Heartbeats.
+pub const METHOD_HEARTBEAT_DELETE: &str = "heartbeat.delete";
+/// History operation for Heartbeats.
+pub const METHOD_HEARTBEAT_HISTORY: &str = "heartbeat.history";
+
+/// Rule for a wake-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeTrigger {
+    /// Five fields, evaluated in Daemon local time.
+    Cron(String),
+    /// Absolute one-shot time.
+    At(i64),
+    /// Wake when the Session Harness recovers from an exhausted Usage window.
+    OnUsageLimitReset,
+}
+
+/// Validate a user-supplied trigger mode before saving it.
+pub fn validate_trigger_mode(mode: Option<&str>) -> Result<(), &'static str> {
+    if mode.is_some_and(|id| {
+        id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+    }) {
+        return Err("Enter a nonblank mode ID of at most 256 bytes without control characters.");
+    }
+    Ok(())
+}
+
+/// Parameters for heartbeat.create.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeartbeatCreate {
+    /// Harness mode ID for the trigger Session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Existing Session to wake.
+    pub session_id: String,
+    /// Saved text sent on each run.
+    pub prompt: String,
+    /// Wake-up rule.
+    pub trigger: TimeTrigger,
+    /// Maximum number of submitted prompts.
+    pub max_runs: u32,
+}
+
+/// Parameters for pause, resume, delete and history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatId {
+    /// Daemon-assigned identifier.
+    pub id: String,
+}
+
+/// Create, pause, resume and delete return one item. List returns an array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heartbeat<T = HeartbeatCreate> {
+    /// Daemon-assigned identifier.
+    pub id: String,
+    /// Saved configuration.
+    pub config: T,
+    /// Next tick, absent for a spent one-shot or while waiting for a reset.
+    pub next_run: Option<i64>,
+    /// Submitted prompts including unresolved attempts after a crash.
+    pub runs: u32,
+    /// A reason disables delivery until resumed.
+    pub pause_reason: Option<String>,
+    /// Name of the client that created this trigger, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+/// Notification broadcast when a Heartbeat, Schedule, or PR Watch is created.
+pub const NOTIFY_TRIGGER_CREATED: &str = "trigger.created";
+
+/// Payload for [`NOTIFY_TRIGGER_CREATED`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerCreatedNotification {
+    /// Trigger kind: `"heartbeat"`, `"schedule"`, or `"pr_watch"`.
+    pub kind: String,
+    /// Daemon-assigned identifier.
+    pub id: String,
+    /// Name of the client that created this trigger, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+/// One entry in the history array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatRun {
+    /// Scheduled time of this attempt.
+    pub scheduled_at: i64,
+    /// Result of prompt admission.
+    pub outcome: RunOutcome,
+    /// Workspace and Session created for a Schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleResult>,
+    /// Why an unattended action could not proceed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DenialReason>,
+    /// Cancellation reason when a run was stopped before completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_reason: Option<String>,
+}
+
+/// Fail-closed unattended permission decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenialReason {
+    /// The Harness did not offer, accept or keep the required mode.
+    #[serde(alias = "unsafe_harness", alias = "asking_mode_unavailable")]
+    ModeUnavailable,
+    /// A tool requested interactive approval.
+    InteractivePermissionRequired,
+}
+
+/// Delivery status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    /// Reserved before delivery. A crash can leave delivery uncertain.
+    Pending,
+    /// Accepted by the Session.
+    Submitted,
+    /// A turn or an action required an unavailable approval.
+    Refused,
+    /// Session was busy.
+    SkippedBusy,
+    /// Session no longer exists.
+    Missing,
+    /// Session was archived.
+    Archived,
+    /// Prompt admission failed.
+    Failed,
+}
+
+/// Create operation for Schedules.
+pub const METHOD_SCHEDULE_CREATE: &str = "schedule.create";
+/// List operation for Schedules.
+pub const METHOD_SCHEDULE_LIST: &str = "schedule.list";
+/// Pause operation for Schedules.
+pub const METHOD_SCHEDULE_PAUSE: &str = "schedule.pause";
+/// Resume operation for Schedules.
+pub const METHOD_SCHEDULE_RESUME: &str = "schedule.resume";
+/// Delete operation for Schedules.
+pub const METHOD_SCHEDULE_DELETE: &str = "schedule.delete";
+/// History operation for Schedules.
+pub const METHOD_SCHEDULE_HISTORY: &str = "schedule.history";
+
+/// Configuration for schedule.create.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleCreate {
+    /// Harness mode ID for the trigger Session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Source Git Workspace.
+    pub workspace_id: String,
+    /// Role assigned by the active Lineup.
+    pub role: String,
+    /// First prompt.
+    pub prompt: String,
+    /// Launch rule.
+    pub trigger: TimeTrigger,
+    /// Archive clean, merged runs by default.
+    #[serde(default = "archive_by_default")]
+    pub auto_archive: bool,
+}
+fn archive_by_default() -> bool {
+    true
+}
+
+/// Saved Schedule and trigger state.
+pub type Schedule = Heartbeat<ScheduleCreate>;
+
+/// Resources and cleanup decision for one run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleResult {
+    /// Managed checkout.
+    pub workspace_id: String,
+    /// Absent if startup failed.
+    pub session_id: Option<String>,
+    /// Archive result or reason the checkout remains.
+    pub archive: String,
+}
+
+/// Create operation for PR Watches.
+pub const METHOD_PR_WATCH_CREATE: &str = "pr_watch.create";
+
+/// List operation for PR Watches.
+pub const METHOD_PR_WATCH_LIST: &str = "pr_watch.list";
+
+/// Pause operation for PR Watches.
+pub const METHOD_PR_WATCH_PAUSE: &str = "pr_watch.pause";
+
+/// Resume operation for PR Watches.
+pub const METHOD_PR_WATCH_RESUME: &str = "pr_watch.resume";
+
+/// Delete operation for PR Watches.
+pub const METHOD_PR_WATCH_DELETE: &str = "pr_watch.delete";
+
+/// History operation for PR Watches.
+pub const METHOD_PR_WATCH_HISTORY: &str = "pr_watch.history";
+
+/// Configuration for `pr_watch.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrWatchCreate {
+    /// Harness mode ID for the trigger Session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Existing Session to wake.
+    pub session_id: String,
+    /// GitHub owner/repository.
+    pub repo: String,
+    /// Pull request number.
+    pub number: u64,
+    /// Maximum number of wake-ups.
+    pub max_runs: u32,
+}
+/// Saved PR Watch and trigger state.
+pub type PrWatch = Heartbeat<PrWatchCreate>;

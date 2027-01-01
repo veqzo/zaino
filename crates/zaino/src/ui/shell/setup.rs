@@ -35,6 +35,7 @@ struct ShellViews {
     effective_view: gpui::Entity<EffectiveConfigView>,
     sidebar_focus: SidebarFocus,
     packages: Entity<SkillPackagesPage>,
+    triggers: Entity<triggers::TriggersPage>,
     clock: gpui::Entity<crate::ui::relative_clock::RelativeClock>,
     sync_pulse: gpui::Entity<PulseRing>,
     palette_view: gpui::Entity<palette::PaletteView>,
@@ -119,6 +120,7 @@ impl ZainoShell {
             renders: 0,
             sidebar_focus: views.sidebar_focus,
             packages: views.packages,
+            triggers: views.triggers,
             retry_focus: cx.focus_handle().tab_stop(true),
             retry_focus_pending: false,
             mode_highlight: SlidingHighlight::new_at(
@@ -139,7 +141,7 @@ impl ZainoShell {
             settings_subscription: None,
             effective_subscription: None,
             restart_pending: false,
-            restart: None,
+            stop_dialog: None,
             palette_view: views.palette_view,
             context_menu_view: views.context_menu_view,
             toast_view: views.toast_view,
@@ -325,6 +327,8 @@ impl ZainoShell {
                 cx,
             )
         });
+        let triggers =
+            cx.new(|cx| triggers::TriggersPage::new(Arc::clone(tokio_rt), fonts.clone(), cx));
         let package_dialog_view =
             cx.new(|_| packages::PackageDialogView::new(packages.downgrade()));
         packages.update(cx, |page, _| {
@@ -344,6 +348,7 @@ impl ZainoShell {
             effective_view,
             sidebar_focus,
             packages,
+            triggers,
             clock,
             sync_pulse,
             palette_view,
@@ -504,6 +509,15 @@ impl ZainoShell {
             &shell.effective_view,
             |shell, _, error: &crate::ui::EditorFailure, cx| {
                 shell.show_toast(error.0.clone(), true, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &shell.triggers,
+            |shell, _, event: &triggers::TriggersEvent, cx| match event {
+                triggers::TriggersEvent::Toast { text, is_error } => {
+                    shell.show_toast(text.clone(), *is_error, cx);
+                }
             },
         )
         .detach();

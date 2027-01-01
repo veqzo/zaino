@@ -89,8 +89,9 @@ pub(crate) struct SidebarFocus {
     /// Skill packages row focus handle.
     pub skill_packages: FocusHandle,
     /// Sync row focus handle.
-    pub sync_row: FocusHandle,
+    pub(crate) sync_row: FocusHandle,
     lineups: FocusHandle,
+    triggers: FocusHandle,
     /// Settings row focus handle.
     pub settings: FocusHandle,
 }
@@ -105,6 +106,7 @@ impl SidebarFocus {
             skill_packages: cx.focus_handle().tab_stop(true),
             sync_row: cx.focus_handle().tab_stop(true),
             lineups: cx.focus_handle().tab_stop(true),
+            triggers: cx.focus_handle().tab_stop(true),
             settings: cx.focus_handle().tab_stop(true),
         }
     }
@@ -117,6 +119,7 @@ impl SidebarFocus {
             SidebarItem::AgentConfig => &self.agent_config,
             SidebarItem::SkillPackages => &self.skill_packages,
             SidebarItem::Lineups => &self.lineups,
+            SidebarItem::Triggers => &self.triggers,
             SidebarItem::SyncRow => &self.sync_row,
             SidebarItem::Settings => &self.settings,
         }
@@ -453,13 +456,80 @@ fn needs_shared_scroll(window: &Window, state: &SidebarModel, top_inset: f32) ->
         + top_inset
         + 10.0
         + SIDEBAR_BRAND_DESIGN_HEIGHT
-        + 5.0 * layout::NAV_ROW_HEIGHT
+        + 6.0 * layout::NAV_ROW_HEIGHT
         + 10.0
         + WORKSPACES_HEADER_DESIGN_HEIGHT
         + usage_height
         + 2.0 * layout::FOOTER_ROW_HEIGHT
         + gaps;
     design_height - fixed < MIN_WORKSPACE_LIST_DESIGN_HEIGHT
+}
+
+impl Sidebar {
+    fn render_nav_rows(&self, state: &SidebarModel, cx: &mut Context<Self>) -> [AnyElement; 6] {
+        let nav = |id, label, hint, icon, is_active, item| {
+            render_nav_row(
+                id,
+                label,
+                hint,
+                icon,
+                is_active,
+                self.focus.handle(item),
+                self.activate_listener(item, cx),
+            )
+            .into_any_element()
+        };
+        [
+            nav(
+                "new-session-tab",
+                "New session",
+                state.new_session_shortcut.clone(),
+                IconName::NewSession,
+                state.new_session_active,
+                SidebarItem::NewSession,
+            ),
+            nav(
+                "nav-search",
+                "Search",
+                state.search_shortcut.clone(),
+                IconName::Search,
+                false,
+                SidebarItem::Search,
+            ),
+            nav(
+                "nav-agent-config",
+                "Agent config",
+                state.drift_hint.clone(),
+                IconName::AgentConfig,
+                matches!(state.route, NavRoute::AgentConfig(_)),
+                SidebarItem::AgentConfig,
+            ),
+            nav(
+                "nav-skill-packages",
+                "Skill packages",
+                state.update_hint.clone(),
+                IconName::SkillPackages,
+                state.route == NavRoute::SkillPackages,
+                SidebarItem::SkillPackages,
+            ),
+            nav(
+                "nav-lineups",
+                "Lineups",
+                None,
+                IconName::Lineups,
+                state.route == NavRoute::Lineups,
+                SidebarItem::Lineups,
+            ),
+            nav(
+                "nav-triggers",
+                "Triggers",
+                None,
+                IconName::Triggers,
+                state.route == NavRoute::Triggers,
+                SidebarItem::Triggers,
+            ),
+        ]
+    }
 }
 
 impl Render for Sidebar {
@@ -503,57 +573,7 @@ impl Render for Sidebar {
             .text_color(colors::TEXT.to_hsla())
             .child("zaino");
 
-        let active = |route: NavRoute| state.route == route;
-
-        let new_session_row = render_nav_row(
-            "new-session-tab",
-            "New session",
-            state.new_session_shortcut.clone(),
-            IconName::NewSession,
-            state.new_session_active,
-            self.focus.handle(SidebarItem::NewSession),
-            self.activate_listener(SidebarItem::NewSession, cx),
-        );
-
-        let search_row = render_nav_row(
-            "nav-search",
-            "Search",
-            state.search_shortcut.clone(),
-            IconName::Search,
-            false,
-            self.focus.handle(SidebarItem::Search),
-            self.activate_listener(SidebarItem::Search, cx),
-        );
-
-        let agent_row = render_nav_row(
-            "nav-agent-config",
-            "Agent config",
-            state.drift_hint.clone(),
-            IconName::AgentConfig,
-            matches!(state.route, NavRoute::AgentConfig(_)),
-            self.focus.handle(SidebarItem::AgentConfig),
-            self.activate_listener(SidebarItem::AgentConfig, cx),
-        );
-
-        let packages_row = render_nav_row(
-            "nav-skill-packages",
-            "Skill packages",
-            state.update_hint.clone(),
-            IconName::SkillPackages,
-            active(NavRoute::SkillPackages),
-            self.focus.handle(SidebarItem::SkillPackages),
-            self.activate_listener(SidebarItem::SkillPackages, cx),
-        );
-
-        let lineups_row = render_nav_row(
-            "nav-lineups",
-            "Lineups",
-            None,
-            IconName::Lineups,
-            active(NavRoute::Lineups),
-            self.focus.handle(SidebarItem::Lineups),
-            self.activate_listener(SidebarItem::Lineups, cx),
-        );
+        let nav_rows = self.render_nav_rows(&state, cx);
 
         let sync_row = render_sync_row(
             &state.sync,
@@ -591,11 +611,7 @@ impl Render for Sidebar {
                 .flex_col()
                 .gap(unit(2.0))
                 .child(brand)
-                .child(new_session_row)
-                .child(search_row)
-                .child(agent_row)
-                .child(packages_row)
-                .child(lineups_row)
+                .children(nav_rows)
                 .child(workspace_rows)
                 .children(usage);
             let scroll = div()
@@ -612,11 +628,7 @@ impl Render for Sidebar {
         } else {
             sidebar = sidebar
                 .child(brand)
-                .child(new_session_row)
-                .child(search_row)
-                .child(agent_row)
-                .child(packages_row)
-                .child(lineups_row)
+                .children(nav_rows)
                 .child(workspace_rows)
                 .children(usage);
         }

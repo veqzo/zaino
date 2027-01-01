@@ -51,6 +51,7 @@ pub(super) struct ArchiveFlow {
     name: String,
     branch: String,
     pub(super) force: bool,
+    confirmation: Option<String>,
 }
 
 /// What the Settings page shows after a refused, cancelled or failed archive.
@@ -115,6 +116,7 @@ impl SettingsPage {
             name: workspace.name.clone(),
             branch: branch.clone(),
             force: false,
+            confirmation: None,
         };
         let request = HoldDeleteRequest {
             title: "Delete worktree".to_owned(),
@@ -168,6 +170,7 @@ impl SettingsPage {
         let params = zaino_protocol::WorkspaceArchiveParams {
             workspace_id: flow.workspace_id.clone(),
             force: flow.force,
+            confirmation: flow.confirmation.clone(),
         };
         let target = client.clone();
         let task = self
@@ -199,9 +202,15 @@ impl SettingsPage {
                     }
                     Ok(Err(error)) => {
                         let message = daemon_error_message(&error);
-                        if !flow.force && message.contains("confirmation required") {
+                        if message.contains("confirmation required") {
                             if let Some(active) = page.archive.as_mut() {
                                 active.force = true;
+                                active.confirmation = match &error {
+                                    DaemonClientError::Rpc {
+                                        data: Some(data), ..
+                                    } => data["confirmation"].as_str().map(str::to_owned),
+                                    _ => None,
+                                };
                             }
                             let request = HoldDeleteRequest {
                                 title: "Delete worktree".to_owned(),
@@ -398,6 +407,11 @@ pub(super) fn delete_explanation(name: &str, branch: &str) -> String {
 
 pub(super) fn confirmation_explanation(message: &str, branch: &str) -> String {
     let branch = escape_terminal_text(branch);
+    if message.contains("changed since confirmation") {
+        return format!(
+            "The worktree changed since confirmation. Holding deletes all files, including the new changes and ignored files. It can’t be undone. The branch {branch} stays."
+        );
+    }
     let submodules = message.contains("submodule");
     let uncommitted = message.contains("uncommitted changes");
     // This message also names uncommitted changes, so test for it first.

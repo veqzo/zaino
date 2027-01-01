@@ -370,7 +370,7 @@ async fn agy_enterprise_preserves_model_usage_without_a_window() -> anyhow::Resu
     Ok(())
 }
 
-fn make_agy_usage_home() -> anyhow::Result<TempDir> {
+pub(super) fn make_agy_usage_home() -> anyhow::Result<TempDir> {
     let tmp = usage_home("")?;
     let program = toml::Value::String(env!("CARGO_BIN_EXE_fake-acp-agent").to_owned());
     let arg = |file| toml::Value::String(tmp.path().join(file).to_string_lossy().into());

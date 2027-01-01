@@ -100,8 +100,9 @@ pub async fn open(
 ) -> Result<Client> {
     validate_endpoint(url, token)?;
     timeout(DEADLINE, async {
-        let mut connection = connect_client(url, token, id).await.map_err(|_| {
-            Error::Protocol("Cannot reach the Daemon. Check the Relay address and token.")
+        let mut connection = connect_client(url, token, id).await.map_err(|error| match error {
+            Error::Busy => Error::Busy,
+            _ => Error::Protocol("Cannot reach the Daemon. Check the Relay address and token."),
         })?;
         let client = connection.client_id();
         let (state, hello) = noise::Client::start(private, pin)?;
@@ -109,10 +110,10 @@ pub async fn open(
         let (_, reply) = connection.recv().await?;
         let (mut channel, finish) = state
             .finish(&reply, secret.map(<[u8; 32]>::as_slice))
-            .map_err(|_|Error::Protocol("Daemon key changed or handshake refused. Verify the key before pairing again."))?;
+            .map_err(|_|Error::Refused("Daemon key changed or handshake refused. Verify the key before pairing again."))?;
         connection.send(client, &finish).await?;
         let (_, confirmation) = connection.recv().await?;
-        channel.verify_confirmation(&confirmation).map_err(|_|Error::Protocol(if secret.is_some() {
+        channel.verify_confirmation(&confirmation).map_err(|_|Error::Refused(if secret.is_some() {
             "Pairing refused. The secret may be expired or already used. Request a new pairing link."
         } else {
             "Daemon refused this Client. Pair again."

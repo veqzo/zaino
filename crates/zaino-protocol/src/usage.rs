@@ -63,6 +63,9 @@ pub struct UsageSnapshot {
     /// True when the last read failed and any displayed windows are from an earlier observation.
     #[serde(default)]
     pub stale: bool,
+    /// Automatic reads stopped after repeated authentication refusals.
+    #[serde(default)]
+    pub refresh_after_sign_in: bool,
     /// Account label reported by the Harness, when available.
     #[serde(default)]
     pub account: Option<String>,

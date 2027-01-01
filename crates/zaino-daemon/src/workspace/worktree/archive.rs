@@ -104,6 +104,64 @@ fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool)
 }
 
 impl WorkspaceManager {
+    pub(crate) fn check_scheduled(
+        &self,
+        programs: &ProgramTable,
+        source: &str,
+        id: &str,
+        branch: &str,
+        remove: bool,
+    ) -> Result<()> {
+        let target = self.scoped_workspace(programs, source, id)?;
+        let base = self.get(source)?;
+        let verify = |path: &Path, common: &Path| {
+            ensure!(
+                common_dir(programs, path)? == common
+                    && common_dir(programs, Path::new(&base.path))? == common,
+                "repository changed"
+            );
+            if remove {
+                with_isolated_checkout(programs, path, common, |repo| {
+                    check_checkout(programs, repo, false)
+                })?;
+            }
+            let head = git(programs, path, &["symbolic-ref", "HEAD"])?;
+            ensure!(
+                head.stdout_lossy().trim() == format!("refs/heads/{branch}"),
+                "branch changed"
+            );
+            let files = git(programs, path, &["ls-files", "--others", "-z"])?;
+            ensure!(
+                files.stdout.is_empty() && files.stderr.is_empty(),
+                "uncommitted files"
+            );
+            let commit = git(
+                programs,
+                Path::new(&base.path),
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+            )?;
+            git(
+                programs,
+                path,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    "HEAD",
+                    commit.stdout_lossy().trim(),
+                ],
+            )
+            .context("unmerged commits")?;
+            Ok(())
+        };
+        if remove {
+            self.remove_checked(programs, id, false, verify)
+        } else {
+            self.check_archive(programs, id, false)?;
+            let (_, common) = self.managed_worktree(id)?;
+            verify(Path::new(&target.path), &common)
+        }
+    }
+
     pub(crate) fn check_child(
         &self,
         programs: &ProgramTable,
@@ -187,6 +245,49 @@ impl WorkspaceManager {
             }
         }
         Ok(())
+    }
+
+    // A Git status alone misses another edit to an already dirty file.
+    // Include ignored files too: removal deletes them with the checkout.
+    pub(crate) fn archive_revision(&self, programs: &ProgramTable, id: &str) -> Result<String> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let (path, common) = self.managed_worktree(id)?;
+        let mut revision = DefaultHasher::new();
+        id.hash(&mut revision);
+        if path.join(".git").try_exists()? {
+            with_isolated_checkout(programs, &path, &common, |repo| {
+                fs::read(repo.directory.join("HEAD"))?.hash(&mut revision);
+                repo.run(
+                    programs,
+                    &["ls-files", "--stage", "-z"],
+                    WorkspaceGitAccess::ReadOnly,
+                )?
+                .stdout
+                .hash(&mut revision);
+                Ok(())
+            })?;
+        }
+        let mut dirs = vec![path];
+        while let Some(dir) = dirs.pop() {
+            let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_unstable_by_key(fs::DirEntry::file_name);
+            for entry in entries {
+                let meta = entry.metadata()?;
+                entry.path().hash(&mut revision);
+                meta.file_type().hash(&mut revision);
+                meta.len().hash(&mut revision);
+                meta.modified()?.hash(&mut revision);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    (meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.mode()).hash(&mut revision);
+                }
+                if meta.is_dir() && !crate::import::is_store_link(&meta) {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        Ok(format!("{:016x}", revision.finish()))
     }
 
     pub(crate) fn check_archive(

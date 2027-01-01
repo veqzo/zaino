@@ -302,8 +302,10 @@ impl Transport {
                 result = Box::pin(connect_daemon(&self.url,self.token.as_deref(),&key)) => result,
             };
             if let Ok(socket) = attempt {
-                window = Duration::from_secs(1);
-                self.session(socket, state.clone(), &connected).await;
+                let uptime = self.session(socket, state.clone(), &connected).await;
+                if uptime >= Duration::from_secs(30) {
+                    window = Duration::from_secs(1);
+                }
                 connected.send_replace(None);
             } else {
                 tracing::error!("Relay startup failed, retrying");
@@ -316,17 +318,25 @@ impl Transport {
         }
     }
 
-    async fn session(&self, socket: Connection, state: ServerState, connected: &Connected) {
+    async fn session(
+        &self,
+        socket: Connection,
+        state: ServerState,
+        connected: &Connected,
+    ) -> Duration {
+        let started = tokio::time::Instant::now();
         let mut jobs = tokio::task::JoinSet::new();
         if self
             .run(Box::new(socket), state, &mut jobs, connected)
             .await
             .is_err()
         {
-            tracing::warn!("Relay disconnected");
+            tracing::warn!("Relay disconnected. Another Daemon may be using the same identity.");
         }
+        let uptime = started.elapsed();
         // Let each connection cancel its requests and finish cleanup on EOF.
         while jobs.join_next().await.is_some() {}
+        uptime
     }
 
     async fn run(

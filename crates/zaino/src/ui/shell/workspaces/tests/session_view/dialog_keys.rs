@@ -1,9 +1,10 @@
 use super::*;
 use crate::ui::components::DialogKind;
 
-const COVERED_DIALOG_KINDS: [DialogKind; 8] = [
+const COVERED_DIALOG_KINDS: [DialogKind; 9] = [
     DialogKind::Package,
     DialogKind::Pin,
+    DialogKind::Archive,
     DialogKind::Restart,
     DialogKind::Hold,
     DialogKind::AddDaemon,
@@ -30,7 +31,7 @@ async fn check_dialog_keyboard(app: &mut TestAppContext, kind: DialogKind) -> an
             match kind {
                 Quit | Leave | RemoveDaemon => press(&mut f, "tab"),
                 AddDaemon | Package => press(&mut f, "shift-tab"),
-                Restart | Pin | Hold => {}
+                Archive | Restart | Pin | Hold => {}
             }
         }
         press(&mut f, key);
@@ -64,6 +65,7 @@ macro_rules! dialog_keyboard_test {
 
 dialog_keyboard_test!(shared_dialog_keyboard_quit, DialogKind::Quit);
 dialog_keyboard_test!(shared_dialog_keyboard_leave, DialogKind::Leave);
+dialog_keyboard_test!(shared_dialog_keyboard_archive, DialogKind::Archive);
 dialog_keyboard_test!(shared_dialog_keyboard_restart, DialogKind::Restart);
 dialog_keyboard_test!(shared_dialog_keyboard_add_daemon, DialogKind::AddDaemon);
 dialog_keyboard_test!(
@@ -91,6 +93,15 @@ fn open(f: &mut Fixture, kind: DialogKind) -> (&'static str, usize) {
             f.click("ui-scale-125");
             f.click("nav-lineups");
             ("settings-leave-discard", 4)
+        }
+        DialogKind::Archive => {
+            f.client
+                .set_session_state(&f.session_id, SessionStateKind::WaitingForReply);
+            f.advance(3000);
+            f.open_session();
+            open_session_context_menu(f);
+            f.click("context-menu-archive");
+            ("archive-confirm", 2)
         }
         DialogKind::Restart => {
             f.client

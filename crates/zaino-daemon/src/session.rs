@@ -17,25 +17,28 @@ mod permissions;
 pub(crate) mod program;
 mod progress;
 mod prompts;
+mod schedule;
 mod selections;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 pub(crate) mod ticket_cache;
 mod turns;
+mod unattended;
+pub(crate) use unattended::Run;
+use unattended::{PendingResult, Unattended};
 pub(crate) mod upload;
 mod wire;
 
 use crate::notify::Notifier;
 use crate::paths::DaemonPaths;
 use crate::workspace::{WorkspaceError, WorkspaceManager};
-use acp::{AcpClient, AcpError, AcpIncoming, AcpReply, SelectionKind};
+use acp::{AcpClient, AcpError, AcpIncoming, SelectionKind};
 use adapter::{HarnessRegistry, SessionHarnessAdapter};
 use config::PreparedLaunch;
 use credential_relay::{CredentialRelay, RELAY_RETRY};
-use permissions::PendingPermissions;
+use permissions::{PendingPermissions, PermissionRequest};
 use selections::clear_live_selections;
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,6 +71,9 @@ pub(crate) enum SessionError {
     /// Workspace lookup failed.
     #[error("{0}")]
     Workspace(#[from] WorkspaceError),
+    /// Unattended execution cannot safely proceed.
+    #[error("unattended approval refused")]
+    UnattendedRefused(zaino_protocol::DenialReason),
     /// Requested Harness is not registered.
     #[error("unknown harness `{harness}`")]
     UnknownHarness {
@@ -168,22 +174,11 @@ pub(crate) enum SessionError {
     },
 }
 
-struct PermissionRequest {
-    request_id: String,
-    reply: AcpReply,
-    params: Value,
-}
-
-impl PermissionRequest {
-    fn cancel(self) -> Result<(), AcpError> {
-        self.reply.cancel()
-    }
-}
-
 #[derive(Default)]
 struct ActiveTurn {
     id: u64,
     cancel_requested: bool,
+    restoring_mode: bool,
     deferred_permissions: Vec<PermissionRequest>,
     /// Keeps Usage limits fresh while the turn runs.
     _usage_demand: Option<crate::usage::UsageDemand>,
@@ -214,7 +209,9 @@ struct SessionRecord {
     login_mode: zaino_harness::LoginMode,
     orchestration: bool,
     parent_id: Option<String>,
-    pending_results: std::collections::VecDeque<u64>,
+    restore_mode: Option<String>,
+    pending_results: std::collections::VecDeque<PendingResult>,
+    unattended: Option<Unattended>,
     dto: SessionDto,
     cwd: PathBuf,
     agent_session_id: Option<String>,
@@ -264,6 +261,7 @@ impl SessionRecord {
             observed: self.observed.clone(),
             dto,
             effective_config: self.effective_config.clone(),
+            restore_mode: self.restore_mode.clone(),
             pending_results: self.pending_results.clone(),
             cwd: self.cwd.clone(),
             agent_session_id: self.agent_session_id.clone(),
@@ -344,6 +342,9 @@ pub(crate) struct SessionManager {
     github_enabled: tokio::sync::watch::Sender<bool>,
     ticket_requests: Mutex<ticket_cache::Requests>,
     ticket_bindings_changed: tokio::sync::Notify,
+    pub(crate) denials: std::sync::OnceLock<
+        tokio::sync::mpsc::UnboundedSender<(Run, zaino_protocol::DenialReason)>,
+    >,
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
     perm_epoch: String,
@@ -391,6 +392,7 @@ impl SessionManager {
             ),
             ticket_requests: Mutex::default(),
             ticket_bindings_changed: tokio::sync::Notify::new(),
+            denials: std::sync::OnceLock::new(),
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(1),
             perm_epoch,
@@ -491,39 +493,32 @@ impl SessionManager {
     pub(crate) async fn archive(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         self.wait_loaded().await?;
         let _tree = self.tree.lock().await;
-        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
-        let mut children = HashMap::<String, Vec<String>>::new();
-        for entry in entries {
-            let record = entry.record.lock().await;
-            if !record.dto.archived
-                && let Some(parent) = &record.parent_id
-            {
-                children
-                    .entry(parent.clone())
-                    .or_default()
-                    .push(record.dto.id.clone());
-            }
-        }
-        let mut tree = vec![session_id.to_owned()];
-        let mut index = 0;
-        while index < tree.len() {
-            if let Some(ids) = children.remove(&tree[index]) {
-                tree.extend(ids);
-            }
-            index += 1;
-        }
+        let tree = self.session_tree(session_id).await;
+        self.archive_tree(session_id, &tree, false).await
+    }
+
+    async fn archive_tree(
+        &self,
+        session_id: &str,
+        tree: &[String],
+        lifecycles_locked: bool,
+    ) -> Result<SessionDto, SessionError> {
         // Stop descendants first. A cleanup error must not leave siblings live.
         let mut failure = None;
         for id in tree.iter().skip(1).rev() {
-            if let Err(error) = self.archive_one(id).await {
+            if let Err(error) = self.archive_one(id, lifecycles_locked).await {
                 failure = Some(error);
             }
         }
-        let dto = self.archive_one(session_id).await?;
+        let dto = self.archive_one(session_id, lifecycles_locked).await?;
         failure.map_or(Ok(dto), Err)
     }
 
-    async fn archive_one(&self, session_id: &str) -> Result<SessionDto, SessionError> {
+    async fn archive_one(
+        &self,
+        session_id: &str,
+        lifecycle_locked: bool,
+    ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
         // The archive appends an event, so the log must be readable or damaged.
         match self.loaded(&entry).await {
@@ -531,7 +526,11 @@ impl SessionManager {
             Err(error) => return Err(error),
         }
         entry.cancel.cancel();
-        let _lifecycle = entry.lifecycle.lock().await;
+        let _lifecycle = if lifecycle_locked {
+            None
+        } else {
+            Some(entry.lifecycle.lock().await)
+        };
         let config_dir = self
             .store
             .config_dir(session_id)
@@ -643,7 +642,13 @@ impl StartedAgent {
         let relay =
             CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_RETRY);
         let discovery = registry.register(launch.authorization.as_deref(), launch.orchestration);
-        match AcpClient::spawn(&launch.spec, cwd, launch.secrets.take(), harness) {
+        match AcpClient::spawn(
+            &launch.spec,
+            cwd,
+            launch.secrets.take(),
+            launch.authorization.as_deref(),
+            harness,
+        ) {
             Ok((acp, in_rx)) => Ok(Self {
                 acp: Arc::new(acp),
                 relay,
@@ -698,7 +703,11 @@ fn set_state(
         }
         _ => None,
     };
-    if record.dto.state != state
+    if !record
+        .unattended
+        .as_ref()
+        .is_some_and(|run| run.denied || run.limited)
+        && record.dto.state != state
         && let Some(kind) = attention
     {
         let notice = SessionAttention {

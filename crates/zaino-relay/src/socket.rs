@@ -1,5 +1,6 @@
 use super::{ClientId, DaemonId, Error, HashMap, Mutex, Result, TcpStream};
 use super::{DEADLINE, LimitedSocket, Message, Queued, Routes, forward, mpsc, timeout};
+use super::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     io,
@@ -45,6 +46,55 @@ impl AsyncWrite for Limited {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Controls {
+    window: Option<Instant>,
+    count: usize,
+}
+
+impl Controls {
+    pub(super) fn record(&mut self) -> Result<()> {
+        if self
+            .window
+            .is_none_or(|start| start.elapsed() >= Duration::from_secs(1))
+        {
+            self.window = Some(Instant::now());
+            self.count = 0;
+        }
+        self.count += 1;
+        ensure!(self.count <= 256, "control rate exceeded");
+        Ok(())
+    }
+}
+
+pub(super) enum Progress {
+    Flushed,
+    Incoming(Message),
+}
+
+// Keep reading while TCP backpressure blocks a flush. Both peers may be
+// writing an entire RPC frame before either starts reading its response.
+pub(super) async fn progress(
+    socket: &mut LimitedSocket,
+    flushing: bool,
+    read: bool,
+) -> Result<Progress> {
+    use futures_util::{Sink, Stream};
+    std::future::poll_fn(|cx| {
+        if flushing && let Poll::Ready(result) = Pin::new(&mut *socket).poll_flush(cx) {
+            result?;
+            return Poll::Ready(Ok(Progress::Flushed));
+        }
+        if read && let Poll::Ready(message) = Pin::new(&mut *socket).poll_next(cx) {
+            return Poll::Ready(Ok(Progress::Incoming(
+                message.ok_or(Error::Protocol("closed"))??,
+            )));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 pub(super) async fn transfer(
     socket: &mut LimitedSocket,
     routes: &Routes,
@@ -83,8 +133,40 @@ type Receipt = oneshot::Sender<()>;
 pub(super) struct Sockets(Mutex<HashMap<Address, mpsc::Sender<Receipt>>>);
 
 impl Sockets {
-    pub(super) async fn has_clients(&self, id: DaemonId) -> bool {
-        self.0.lock().await.keys().any(|(daemon, _)| *daemon == id)
+    // Only a verified registration reaches this point. Wait outside the
+    // route lock so the old handlers can finish their own cleanup.
+    pub(super) async fn claim<'a>(
+        &self,
+        id: DaemonId,
+        peers: &'a Mutex<HashMap<Address, super::Route>>,
+    ) -> tokio::sync::MutexGuard<'a, HashMap<Address, super::Route>> {
+        loop {
+            let mut map = peers.lock().await;
+            if let Some(owner) = map.get_mut(&(id, 0)) {
+                if owner.tx.is_closed() {
+                    self.disconnect(id).await;
+                    map.retain(|(daemon, _), _| *daemon != id);
+                    continue;
+                }
+                if let Some(stop) = owner.finish.take() {
+                    drop(stop.send(Ok(())));
+                }
+                let previous = owner.tx.clone();
+                drop(map);
+                previous.closed().await;
+                continue;
+            }
+            let mut sockets = self.0.lock().await;
+            sockets.retain(|(daemon, _), socket| *daemon != id || !socket.is_closed());
+            let closing = sockets
+                .iter()
+                .find(|((daemon, _), _)| *daemon == id)
+                .map(|(_, socket)| socket.clone());
+            drop(sockets);
+            let Some(closing) = closing else { return map };
+            drop(map);
+            closing.closed().await;
+        }
     }
 
     pub(super) async fn disconnect(&self, id: DaemonId) {

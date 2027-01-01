@@ -159,6 +159,9 @@ pub enum DaemonClientError {
     /// The Daemon could not prove possession of the shared token.
     #[error("Daemon authentication failed: missing or invalid proof")]
     InvalidDaemonProof,
+    /// The Relay handshake requires manual recovery.
+    #[error("{0}")]
+    RelayRefused(&'static str),
     /// The Daemon returned an unsupported protocol version.
     #[error("incompatible protocol versions: Client {expected}, Daemon {received}")]
     IncompatibleProtocolVersion {

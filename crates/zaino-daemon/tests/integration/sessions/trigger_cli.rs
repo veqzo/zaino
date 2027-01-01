@@ -128,3 +128,59 @@ async fn pr_watch_cli_replaces_config() -> anyhow::Result<()> {
     h.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_uses_local_timezone_by_default_and_accepts_override() -> anyhow::Result<()> {
+    let (_clock, h, _ws, session) = heartbeats::fixture("echo").await?;
+    let session = session.as_str().context("session")?;
+    let created = success(
+        &h,
+        &[
+            "heartbeat",
+            "create",
+            session,
+            "--cron",
+            "0 9 * * *",
+            "--prompt",
+            "tz default",
+        ],
+    )
+    .await?;
+    assert_eq!(created["config"]["timezone"], "Asia/Tokyo");
+    let id = created["id"].as_str().context("id")?;
+    let overridden = success(
+        &h,
+        &[
+            "heartbeat",
+            "update",
+            id,
+            session,
+            "--cron",
+            "0 9 * * *",
+            "--timezone",
+            "Europe/Berlin",
+            "--prompt",
+            "tz override",
+        ],
+    )
+    .await?;
+    assert_eq!(overridden["config"]["timezone"], "Europe/Berlin");
+    let bad = cli(
+        &h,
+        &[
+            "heartbeat",
+            "create",
+            session,
+            "--cron",
+            "0 9 * * *",
+            "--timezone",
+            "Mars/Olympus",
+            "--prompt",
+            "bad tz",
+        ],
+    )
+    .await?;
+    assert!(!bad.status.success());
+    h.handle.shutdown().await;
+    Ok(())
+}

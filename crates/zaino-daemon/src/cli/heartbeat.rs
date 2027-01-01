@@ -36,9 +36,12 @@ pub(super) struct WakeArgs {
     /// Use stdin by default. Command-line prompts can appear in process lists and shell history.
     #[arg(long)]
     prompt: Option<String>,
-    /// Five fields in Daemon local time.
+    /// Five fields in the configured time zone (defaults to CLI local time zone).
     #[arg(long, required_unless_present_any = ["at","on_usage_limit_reset"], conflicts_with = "at")]
     cron: Option<String>,
+    /// IANA time zone for cron triggers (defaults to the CLI local time zone).
+    #[arg(long)]
+    timezone: Option<String>,
     /// One-shot Unix timestamp in seconds.
     #[arg(long)]
     at: Option<i64>,
@@ -47,18 +50,53 @@ pub(super) struct WakeArgs {
     on_usage_limit_reset: bool,
 }
 impl WakeArgs {
-    fn resolve(self) -> Result<(TimeTrigger, String)> {
+    fn resolve(self) -> Result<(TimeTrigger, String, Option<String>)> {
         let trigger = match self.cron {
             Some(pattern) => TimeTrigger::Cron(pattern),
             None if self.on_usage_limit_reset => TimeTrigger::OnUsageLimitReset,
             None => TimeTrigger::At(self.at.context("missing --at")?),
         };
+        let timezone = match self.timezone {
+            Some(tz) => {
+                tz.parse::<chrono_tz::Tz>()
+                    .map_err(|_| anyhow::anyhow!("invalid IANA time zone: {tz}"))?;
+                Some(tz)
+            }
+            None => local_timezone(),
+        };
         let prompt = match self.prompt {
             Some(text) => text,
             None => std::io::read_to_string(std::io::stdin())?,
         };
-        Ok((trigger, prompt))
+        Ok((trigger, prompt, timezone))
     }
+}
+
+fn local_timezone() -> Option<String> {
+    if let Ok(raw) = std::env::var("TZ") {
+        let candidate = raw.trim().strip_prefix(':').unwrap_or(raw.trim());
+        if !candidate.is_empty() && candidate.parse::<chrono_tz::Tz>().is_ok() {
+            return Some(candidate.to_owned());
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(target) = std::fs::read_link("/etc/localtime") {
+            let text = target.to_string_lossy();
+            if let Some((_, zone)) = text.split_once("zoneinfo/")
+                && zone.parse::<chrono_tz::Tz>().is_ok()
+            {
+                return Some(zone.to_owned());
+            }
+        }
+        if let Ok(contents) = std::fs::read_to_string("/etc/timezone") {
+            let candidate = contents.trim();
+            if !candidate.is_empty() && candidate.parse::<chrono_tz::Tz>().is_ok() {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -110,11 +148,11 @@ impl HeartbeatCommand {
                 wake,
                 max_runs,
             } => {
-                let (trigger, prompt) = wake.resolve()?;
+                let (trigger, prompt, timezone) = wake.resolve()?;
                 (
                     Method::HeartbeatCreate,
                     serde_json::to_value(HeartbeatCreate {
-                        timezone: None,
+                        timezone,
                         mode,
                         session_id,
                         prompt,
@@ -130,13 +168,13 @@ impl HeartbeatCommand {
                 wake,
                 max_runs,
             } => {
-                let (trigger, prompt) = wake.resolve()?;
+                let (trigger, prompt, timezone) = wake.resolve()?;
                 (
                     Method::HeartbeatUpdate,
                     serde_json::to_value(TriggerUpdate {
                         id,
                         config: HeartbeatCreate {
-                            timezone: None,
+                            timezone,
                             mode,
                             session_id,
                             prompt,
@@ -216,11 +254,11 @@ impl ScheduleCommand {
                 keep_workspace,
                 max_runs,
             } => {
-                let (trigger, prompt) = wake.resolve()?;
+                let (trigger, prompt, timezone) = wake.resolve()?;
                 (
                     Method::ScheduleCreate,
                     serde_json::to_value(ScheduleCreate {
-                        timezone: None,
+                        timezone,
                         mode,
                         workspace_id,
                         prompt,
@@ -240,13 +278,13 @@ impl ScheduleCommand {
                 keep_workspace,
                 max_runs,
             } => {
-                let (trigger, prompt) = wake.resolve()?;
+                let (trigger, prompt, timezone) = wake.resolve()?;
                 (
                     Method::ScheduleUpdate,
                     serde_json::to_value(TriggerUpdate {
                         id,
                         config: ScheduleCreate {
-                            timezone: None,
+                            timezone,
                             mode,
                             workspace_id,
                             prompt,

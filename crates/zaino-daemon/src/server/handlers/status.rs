@@ -31,7 +31,7 @@ use super::{
 
 pub(super) async fn handle_initialize(
     state: &ServerState,
-    client: &mut Option<zaino_protocol::ClientCapabilities>,
+    client: &mut super::ClientInfo,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: InitializeParams = parse_required_params(params)?;
@@ -47,6 +47,7 @@ pub(super) async fn handle_initialize(
 
     let paths = state.paths.clone();
     let machine = run_blocking(move || Ok(resolve_optional_machine(&paths))).await?;
+    let name = parsed.client_name.as_str().to_owned();
     if let Some(peer) = state.relay_peer.clone() {
         run_blocking(move || {
             peer.rename(parsed.client_name)
@@ -54,7 +55,8 @@ pub(super) async fn handle_initialize(
         })
         .await?;
     }
-    *client = Some(parsed.capabilities);
+    client.name = (!name.is_empty()).then_some(name);
+    client.capabilities = Some(parsed.capabilities);
 
     to_json(&InitializeResult {
         container: state.container_paths.is_some(),

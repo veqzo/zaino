@@ -72,6 +72,12 @@ pub(crate) struct ServerState {
     pub(crate) sessions: Arc<SessionManager>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ClientInfo {
+    pub(super) capabilities: Option<zaino_protocol::ClientCapabilities>,
+    pub(super) name: Option<String>,
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "The exhaustive method table keeps each RPC beside its handler for review"
@@ -80,7 +86,7 @@ pub(crate) struct ServerState {
 pub(crate) async fn dispatch_request(
     state: &ServerState,
     visibility: &crate::session::ticket_cache::Visibility,
-    client: &mut Option<zaino_protocol::ClientCapabilities>,
+    client: &mut ClientInfo,
     req: JsonRpcRequest,
     method: Option<Method>,
     cancellation: CancellationToken,
@@ -99,7 +105,7 @@ pub(crate) async fn dispatch_request(
     // Notifications from client without `id` do not expect a response, except invalid requests.
     let id = req.id?;
 
-    if method != Some(Method::Initialize) && client.is_none() {
+    if method != Some(Method::Initialize) && client.capabilities.is_none() {
         return Some((
             JsonRpcResponse::err(Some(id), JsonRpcError::not_initialized()),
             false,
@@ -163,9 +169,24 @@ pub(crate) async fn dispatch_request(
         Method::LineupList => lineup::list(state, req.params).await,
         Method::LineupActivate => lineup::activate(state, req.params).await,
         Method::LineupUpdate => lineup::update(state, req.params).await,
-        Method::PrWatchCreate => state.heartbeats.watch(&state.sessions, req.params).await,
-        Method::HeartbeatCreate => state.heartbeats.create(&state.sessions, req.params).await,
-        Method::ScheduleCreate => state.heartbeats.schedule(&state.sessions, req.params).await,
+        Method::PrWatchCreate => {
+            state
+                .heartbeats
+                .watch(&state.sessions, req.params, client.name.clone())
+                .await
+        }
+        Method::HeartbeatCreate => {
+            state
+                .heartbeats
+                .create(&state.sessions, req.params, client.name.clone())
+                .await
+        }
+        Method::ScheduleCreate => {
+            state
+                .heartbeats
+                .schedule(&state.sessions, req.params, client.name.clone())
+                .await
+        }
         Method::ScheduleList
         | Method::SchedulePause
         | Method::ScheduleResume
@@ -205,7 +226,8 @@ pub(crate) async fn dispatch_request(
         Method::SessionProgressRefresh => session::refresh(state, req.params, cancellation).await,
         Method::SessionProgressShown => session::shown(state, visibility, req.params),
         Method::SessionSubscribe => {
-            handle_session_subscribe(state, visibility, req.params, client.as_ref()).await
+            handle_session_subscribe(state, visibility, req.params, client.capabilities.as_ref())
+                .await
         }
         Method::SessionImageRead => handle_session_image_read(state, req.params).await,
         Method::ClientFocus => {

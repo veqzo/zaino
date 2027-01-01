@@ -231,7 +231,7 @@ async fn forward_notification<S: FrameWriter>(
         {
             held.push_back(notif);
             if (held.len() >= MAX_HELD_NOTIFICATIONS || !requests.holds_notifications())
-                && !send_notifications(socket, held, requests.client.as_ref()).await
+                && !send_notifications(socket, held, requests.client.capabilities.as_ref()).await
             {
                 return false;
             }
@@ -242,7 +242,7 @@ async fn forward_notification<S: FrameWriter>(
             // The missed ones can have announced a list change.
             held.push_back(Outgoing::lists_changed());
             if !requests.holds_notifications()
-                && !send_notifications(socket, held, requests.client.as_ref()).await
+                && !send_notifications(socket, held, requests.client.capabilities.as_ref()).await
             {
                 return false;
             }
@@ -274,7 +274,7 @@ async fn finish_request<S: FrameWriter>(
         }
     }
     requests.holds_notifications()
-        || send_notifications(socket, held, requests.client.as_ref()).await
+        || send_notifications(socket, held, requests.client.capabilities.as_ref()).await
 }
 
 /// An accepted stop takes effect even when revocation drops this connection mid-write.
@@ -344,7 +344,7 @@ struct Requests {
     attention: Option<crate::notify::AttentionClient>,
     state: ServerState,
     visibility: crate::session::ticket_cache::Visibility,
-    client: Option<zaino_protocol::ClientCapabilities>,
+    client: handlers::ClientInfo,
     /// Cancelled when the connection ends.
     connection: CancellationToken,
     tasks: JoinSet<Outcome>,
@@ -364,7 +364,7 @@ impl Requests {
             state: state.clone(),
             visibility,
             attention: None,
-            client: None,
+            client: handlers::ClientInfo::default(),
             connection,
             tasks: JoinSet::new(),
             open: HashMap::new(),
@@ -495,7 +495,7 @@ impl Requests {
     }
 
     fn notification(&self, method: Option<Method>, request: JsonRpcRequest) {
-        if self.client.is_none() || method != Some(Method::RequestCancel) {
+        if self.client.capabilities.is_none() || method != Some(Method::RequestCancel) {
             return;
         }
         let Some(Ok(params)) = request

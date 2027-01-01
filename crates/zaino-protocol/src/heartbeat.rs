@@ -60,6 +60,24 @@ pub struct Heartbeat<T = HeartbeatCreate> {
     pub runs: u32,
     /// A reason disables delivery until resumed.
     pub pause_reason: Option<String>,
+    /// Name of the client that created this trigger, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+/// Notification broadcast when a Heartbeat, Schedule, or PR Watch is created.
+pub const NOTIFY_TRIGGER_CREATED: &str = "trigger.created";
+
+/// Payload for [`NOTIFY_TRIGGER_CREATED`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerCreatedNotification {
+    /// Trigger kind: `"heartbeat"`, `"schedule"`, or `"pr_watch"`.
+    pub kind: String,
+    /// Daemon-assigned identifier.
+    pub id: String,
+    /// Name of the client that created this trigger, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 /// One entry in the history array.
@@ -75,6 +93,9 @@ pub struct HeartbeatRun {
     /// Why an unattended action could not proceed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<DenialReason>,
+    /// Cancellation reason when a run was stopped before completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_reason: Option<String>,
 }
 
 /// Fail-closed unattended permission decisions.

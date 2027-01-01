@@ -13,6 +13,7 @@ impl Handle {
         &self,
         sessions: &SessionManager,
         params: Option<Value>,
+        created_by: Option<String>,
     ) -> Reply {
         self.available()?;
         let config: HeartbeatCreate = parse_required_params(params)?;
@@ -27,8 +28,12 @@ impl Handle {
         } else {
             None
         };
-        self.send(Operation::Create(Target::Session(config), target))
-            .await
+        self.send(Operation::Create(
+            Target::Session(config),
+            target,
+            created_by,
+        ))
+        .await
     }
 
     pub(in crate::server) async fn create_self(
@@ -54,7 +59,13 @@ impl Handle {
             .session_root(&caller.id)
             .await
             .ok_or_else(|| Error::invalid_params("unknown Session tree"))?;
-        self.send(Operation::CreateSelf(config, target, root)).await
+        self.send(Operation::CreateSelf(
+            config,
+            target,
+            root,
+            Some(format!("mcp:{}", caller.id)),
+        ))
+        .await
     }
 
     pub(in crate::server) async fn request_schedule(
@@ -99,6 +110,7 @@ impl Handle {
         &self,
         sessions: &SessionManager,
         params: Option<Value>,
+        created_by: Option<String>,
     ) -> Reply {
         self.available()?;
         let config: ScheduleCreate = parse_required_params(params)?;
@@ -106,14 +118,19 @@ impl Handle {
             Error::invalid_params("expected a registered Workspace and a Role in the active Lineup")
         })?;
         let target = matches!(config.trigger, TimeTrigger::OnUsageLimitReset).then_some(harness);
-        self.send(Operation::Create(Target::Schedule(config), target))
-            .await
+        self.send(Operation::Create(
+            Target::Schedule(config),
+            target,
+            created_by,
+        ))
+        .await
     }
 
     pub(in crate::server) async fn watch(
         &self,
         sessions: &SessionManager,
         params: Option<Value>,
+        created_by: Option<String>,
     ) -> Reply {
         self.available()?;
         let config: zaino_protocol::PrWatchCreate = parse_required_params(params)?;
@@ -127,6 +144,7 @@ impl Handle {
                 prompt: String::new(),
             },
             None,
+            created_by,
         ))
         .await
     }

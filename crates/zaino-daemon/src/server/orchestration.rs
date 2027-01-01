@@ -411,7 +411,11 @@ async fn trigger_tool(
                 .ok_or("Session is no longer live")?;
             state
                 .heartbeats
-                .schedule(&state.sessions, Some(approved))
+                .schedule(
+                    &state.sessions,
+                    Some(approved),
+                    Some(format!("mcp:{}", caller.id)),
+                )
                 .await
         }
         _ => return Err("Unknown trigger tool".into()),

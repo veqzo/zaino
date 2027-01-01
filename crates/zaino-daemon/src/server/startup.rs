@@ -128,6 +128,7 @@ pub(super) async fn start_with_github(
         config.paths.data_dir().join("heartbeats.json"),
         usage.clone(),
         sessions.clone(),
+        notif_tx.clone(),
         config.shutdown.clone(),
     )
     .await

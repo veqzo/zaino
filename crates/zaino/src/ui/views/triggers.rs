@@ -1,5 +1,6 @@
 //! Triggers page entity and rendering (`DESIGN.md` §18).
 
+mod announce;
 mod create_form;
 mod details;
 mod header;
@@ -49,6 +50,7 @@ pub(crate) struct TriggersPage {
     client_generation: u64,
     request_shown_at: BTreeMap<String, (String, Instant)>,
     changed_request_notice: Option<String>,
+    announced: announce::Announced,
     pub(super) details_opened_at: Option<Instant>,
     pub(super) countdown_active: bool,
     fonts: FontFamilies,
@@ -66,6 +68,7 @@ impl TriggersPage {
             client_generation: 0,
             request_shown_at: BTreeMap::new(),
             changed_request_notice: None,
+            announced: announce::Announced::default(),
             details_opened_at: None,
             countdown_active: false,
             fonts,
@@ -103,9 +106,13 @@ impl TriggersPage {
             cx,
             future,
             move |page, result, cx| {
-                let prev = page.model.snapshot.clone();
+                let loaded = result.is_ok();
                 page.model.apply_load_result(generation, result);
-                requests::notify_new_pauses(&page.model, &prev, current_epoch_seconds(), cx);
+                if loaded {
+                    for notice in page.announced.notices(&page.model, current_epoch_seconds()) {
+                        cx.emit(TriggersEvent::Notify(notice));
+                    }
+                }
                 page.sync_request_timers(cx);
                 cx.emit(TriggersEvent::WaitingCountChanged);
             },
@@ -131,12 +138,6 @@ impl TriggersPage {
         let mut needs_timer = false;
         for req in &self.model.snapshot.schedule_requests {
             let entry = self.request_shown_at.get(&req.id);
-            if entry.is_none() {
-                cx.emit(TriggersEvent::Notify(TriggerNotice {
-                    message: "Schedule needs approval".to_owned(),
-                    target: TriggerNoticeTarget::ScheduleRequest(req.id.clone()),
-                }));
-            }
             if entry.is_none_or(|(hash, _)| hash != &req.content_hash) {
                 self.request_shown_at
                     .insert(req.id.clone(), (req.content_hash.clone(), now));

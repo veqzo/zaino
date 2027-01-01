@@ -1367,4 +1367,64 @@ mod tests {
             })
             .expect("deliver trigger change");
     }
+
+    #[gpui::test]
+    async fn first_load_and_reconnect_repeat_no_notification(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let mut watch = mock.pr_watch_list().await.expect("list").remove(0);
+        watch.pause_reason = Some("GitHub login required".into());
+        mock.set_pr_watches(vec![watch]);
+        mock.set_schedule_requests(vec![sample_request("req-1")]);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        let received = capture_notices(app, window);
+        wait_for(app, window, &rt, |m| m.snapshot.schedule_requests.len() == 1);
+
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.set_client(None, cx);
+                    page.set_client(Some(mock.clone()), cx);
+                    page.reload(cx);
+                });
+            })
+            .expect("reconnect");
+        wait_for(app, window, &rt, |m| m.snapshot.schedule_requests.len() == 1);
+        assert_eq!(*received.lock().expect("lock"), Vec::<TriggerNotice>::new());
+
+        mock.set_schedule_requests(vec![sample_request("req-1"), sample_request("req-2")]);
+        announce_trigger_change(app, window);
+        wait_for(app, window, &rt, |m| m.snapshot.schedule_requests.len() == 2);
+        let targets: Vec<_> = received
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|notice| notice.target.clone())
+            .collect();
+        assert_eq!(
+            targets,
+            [TriggerNoticeTarget::ScheduleRequest("req-2".into())]
+        );
+    }
+
+    fn sample_request(id: &str) -> zaino_protocol::ScheduleRequest {
+        zaino_protocol::ScheduleRequest {
+            id: id.into(),
+            config: ScheduleCreate {
+                timezone: Some("UTC".into()),
+                mode: None,
+                workspace_id: "ws-1".into(),
+                role: "reviewer".into(),
+                prompt: "Audit nightly".into(),
+                trigger: TimeTrigger::Cron("0 2 * * *".into()),
+                auto_archive: true,
+                max_runs: None,
+            },
+            repo: "/tmp/repo".into(),
+            requested_by: "sess-1".into(),
+            requested_at: 1_800_000_000,
+            content_hash: "h1".into(),
+            state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
+        }
+    }
 }

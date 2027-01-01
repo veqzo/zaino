@@ -309,7 +309,7 @@ impl ZainoShell {
         self.packages
             .update(cx, |p, _| p.client.clone_from(&client));
         self.triggers
-            .update(cx, |p, _| p.client.clone_from(&client));
+            .update(cx, |p, cx| p.set_client(client.clone(), cx));
         self.client = client;
         if self.notices.activation.is_some() {
             self.report_focus();
@@ -432,6 +432,7 @@ impl ZainoShell {
                                 shell.reset_session_streams();
                                 shell.watch_selected_session(cx);
                                 shell.load_usage(None, cx);
+                                shell.reload_triggers_if_shown(cx);
                             });
                             if updated.is_err() {
                                 break;

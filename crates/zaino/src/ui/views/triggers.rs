@@ -60,6 +60,7 @@ pub(crate) struct TriggersPage {
     pub(crate) model: TriggersViewModel,
     pub(crate) focus: TriggersFocus,
     pub(crate) client: Option<Arc<dyn DaemonClient>>,
+    client_generation: u64,
     fonts: FontFamilies,
     runtime: Arc<Runtime>,
 }
@@ -72,9 +73,22 @@ impl TriggersPage {
             model: TriggersViewModel::new(),
             focus: TriggersFocus::new(cx),
             client: None,
+            client_generation: 0,
             fonts,
             runtime,
         }
+    }
+
+    /// Replaces the Daemon client, resets view state, and invalidates in-flight responses.
+    pub(crate) fn set_client(
+        &mut self,
+        client: Option<Arc<dyn DaemonClient>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.client_generation = self.client_generation.wrapping_add(1);
+        self.client = client;
+        self.model = TriggersViewModel::new();
+        cx.notify();
     }
 
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
@@ -94,6 +108,9 @@ impl TriggersPage {
             move |page, result, _cx| page.model.apply_load_result(generation, result),
             move |page| page.model.fail_load(generation),
         );
+        if let Some(expanded) = self.model.expanded.clone() {
+            self.load_history(expanded, cx);
+        }
     }
 
     pub(crate) fn open_create(
@@ -301,18 +318,24 @@ impl TriggersPage {
     }
 
     pub(crate) fn toggle_history(&mut self, kind: TriggerKind, id: String, cx: &mut Context<Self>) {
-        let key = TriggerKey::new(kind, id.clone());
+        let key = TriggerKey::new(kind, id);
         if self.model.expanded.as_ref() == Some(&key) {
             self.model.expanded = None;
             cx.notify();
             return;
         }
         self.model.expanded = Some(key.clone());
-        self.model.history_error = None;
+        self.load_history(key, cx);
+    }
+
+    fn load_history(&mut self, key: TriggerKey, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             cx.notify();
             return;
         };
+        let kind = key.kind;
+        let id = key.id.clone();
+        self.model.history_error = None;
         self.model.history_loading = Some(key.clone());
         cx.notify();
         let future = async move {
@@ -358,6 +381,7 @@ impl TriggersPage {
         Apply: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
         Lost: FnOnce(&mut Self) + 'static,
     {
+        let generation = self.client_generation;
         let (tx, rx) = oneshot::channel();
         self.runtime.spawn(async move {
             drop(tx.send(future.await));
@@ -365,6 +389,9 @@ impl TriggersPage {
         cx.spawn(async move |this, cx| {
             let outcome = rx.await;
             drop(this.update(cx, |page, cx| {
+                if page.client_generation != generation {
+                    return;
+                }
                 match outcome {
                     Ok(value) => apply(page, value, cx),
                     Err(_) => lost(page),
@@ -390,7 +417,14 @@ fn render_triggers_page(
     window: &mut Window,
     cx: &mut Context<TriggersPage>,
 ) -> Div {
-    let header = render_header(model.create_form.is_some(), model.loading, window, cx);
+    let header_is_primary = model.create_form.is_none() && model.confirm_delete.is_none();
+    let header = render_header(
+        model.create_form.is_some(),
+        header_is_primary,
+        model.loading,
+        window,
+        cx,
+    );
     let refusal_banner = render_refusal_banner();
 
     let mut column = div()
@@ -405,7 +439,12 @@ fn render_triggers_page(
 
     if let Some(form) = &model.create_form {
         column = column.child(create_form::render_create_form(
-            form, focus, fonts, window, cx,
+            form,
+            focus,
+            fonts,
+            model.confirm_delete.is_none(),
+            window,
+            cx,
         ));
     }
 
@@ -498,16 +537,17 @@ pub(super) fn error_line(text: String) -> Div {
 
 fn render_header(
     create_open: bool,
+    primary: bool,
     loading: bool,
     window: &mut Window,
     cx: &mut Context<TriggersPage>,
 ) -> Div {
     let new_button = button(
         ("triggers-new", 0usize),
-        if create_open {
-            Button::Bordered
-        } else {
+        if primary {
             Button::Primary
+        } else {
+            Button::Bordered
         },
         true,
         window,

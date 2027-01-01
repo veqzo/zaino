@@ -7132,7 +7132,9 @@ async fn ticket_pin_menu_and_input(app: &mut TestAppContext) {
     for item in items {
         assert!(f.view.drawn_bounds(item).is_none());
     }
-    assert!(f.view.drawn_bounds("context-menu-divider-2").is_none());
+    // With GitHub Tickets hidden, only the Copy/Archive and Triggers dividers remain.
+    assert!(f.view.drawn_bounds("context-menu-divider-3").is_none());
+    assert!(f.view.drawn_bounds("context-menu-divider-2").is_some());
     assert!(f.view.drawn_bounds("context-menu-divider-1").is_some());
 }
 

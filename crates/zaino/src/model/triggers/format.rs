@@ -175,6 +175,22 @@ pub(crate) fn pr_watch_time_text() -> &'static str {
     "follows reviews and checks"
 }
 
+/// Resolves a Harness display name from an optional [`UsageWait`] payload (§18.3).
+pub(crate) fn usage_wait_harness_name(wait: Option<&UsageWait>) -> Option<String> {
+    let UsageWait::Reset { harness, .. } = wait? else {
+        return None;
+    };
+    let trimmed = harness.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let display = zaino_protocol::HarnessKind::ALL
+        .iter()
+        .find(|kind| kind.as_str() == trimmed)
+        .map_or(trimmed, |kind| kind.display_name());
+    Some(display.to_owned())
+}
+
 /// Formats a Schedule request header time with full zone (§18.5).
 pub(crate) fn format_request_time(
     trigger: &TimeTrigger,
@@ -183,8 +199,20 @@ pub(crate) fn format_request_time(
 ) -> String {
     let eff_zone = effective_zone(trigger_tz, client_tz);
     let (base, _) = format_trigger_time(trigger, Some(client_tz), client_tz, None);
-    let capitalized = capitalize_first(&base);
+    let with_at = insert_at_before_time(&base);
+    let capitalized = capitalize_first(&with_at);
     format!("{capitalized} ({eff_zone})")
+}
+
+fn insert_at_before_time(label: &str) -> String {
+    if let Some((prefix, rest)) = label.split_once(' ')
+        && rest.len() == 5
+        && rest.as_bytes()[2] == b':'
+        && !prefix.eq_ignore_ascii_case("every")
+    {
+        return format!("{prefix} at {rest}");
+    }
+    label.to_owned()
 }
 
 /// Formats a tooltip showing the full zone and raw cron text when present (§18.3).
@@ -1013,5 +1041,47 @@ mod tests {
 
         assert_eq!(escape_hidden_chars("hi\u{202E}there"), "hi\\u{202E}there");
         assert_eq!(escape_hidden_chars("line1\nline2"), "line1\nline2");
+    }
+
+    #[test]
+    fn request_time_title_matches_spec_18_5() {
+        assert_eq!(
+            format_request_time(
+                &TimeTrigger::Cron("0 2 * * *".into()),
+                Some("Europe/Berlin"),
+                "UTC"
+            ),
+            "Daily at 02:00 (Europe/Berlin)"
+        );
+        assert_eq!(
+            format_request_time(
+                &TimeTrigger::Cron("0 2 * * 1-5".into()),
+                Some("Europe/Berlin"),
+                "UTC"
+            ),
+            "Weekdays at 02:00 (Europe/Berlin)"
+        );
+        assert_eq!(
+            format_request_time(
+                &TimeTrigger::Cron("0 2 * * 1".into()),
+                Some("Europe/Berlin"),
+                "UTC"
+            ),
+            "Mon at 02:00 (Europe/Berlin)"
+        );
+    }
+
+    #[test]
+    fn resolves_harness_display_name_for_usage_wait() {
+        let first = zaino_protocol::HarnessKind::ALL[0];
+        let wait = UsageWait::Reset {
+            harness: first.as_str().into(),
+            resets_at_epoch_seconds: None,
+        };
+        assert_eq!(
+            usage_wait_harness_name(Some(&wait)).as_deref(),
+            Some(first.display_name())
+        );
+        assert_eq!(usage_wait_harness_name(None), None);
     }
 }

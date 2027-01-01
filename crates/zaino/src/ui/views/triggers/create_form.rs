@@ -1,6 +1,5 @@
 //! Create and edit trigger dialog (`DESIGN.md` §18.7).
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, FocusHandle, InteractiveElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -9,12 +8,16 @@ use gpui::{
 use crate::assets::FontFamilies;
 use crate::daemon_client::TriggerKind;
 use crate::model::triggers::{
-    COMMON_TIMEZONES, CreateTriggerForm, TriggerRuleMode, TriggersViewModel, format_trigger_time,
+    CreateTriggerForm, REPEAT_PRESETS, TriggerPicker, TriggerRuleMode, TriggersViewModel,
 };
 use crate::theme::{colors, unit};
 use crate::ui::components::{Button, button};
 use crate::ui::text_input::text_field;
 
+use super::pickers::{
+    dropdown_menu, dropdown_shell, render_zone_picker, role_picker_field, session_picker_field,
+    workspace_picker_field,
+};
 use super::{TriggersPage, error_line};
 
 const DIALOG_WIDTH: f32 = 460.0;
@@ -23,7 +26,6 @@ const DIALOG_WIDTH: f32 = 460.0;
 pub(crate) struct TriggersFocus {
     pub(crate) mode: FocusHandle,
     pub(crate) target_id: FocusHandle,
-    pub(crate) role: FocusHandle,
     pub(crate) pr_number: FocusHandle,
     pub(crate) prompt: FocusHandle,
     pub(crate) rule_value: FocusHandle,
@@ -35,7 +37,6 @@ impl TriggersFocus {
         Self {
             mode: cx.focus_handle().tab_stop(true),
             target_id: cx.focus_handle().tab_stop(true),
-            role: cx.focus_handle().tab_stop(true),
             pr_number: cx.focus_handle().tab_stop(true),
             prompt: cx.focus_handle().tab_stop(true),
             rule_value: cx.focus_handle().tab_stop(true),
@@ -139,42 +140,35 @@ pub(super) fn render_dialog(
     // Kind-specific primary fields
     card = match form.kind {
         TriggerKind::Heartbeat => card
-            .child(session_picker_field(form, model, focus, cx))
+            .child(session_picker_field(form, model, cx))
             .child(prompt_field(form, focus, cx))
             .child(when_fields(form, model, focus, fonts, window, cx)),
         TriggerKind::Schedule => card
-            .child(workspace_picker_field(form, model, focus, cx))
-            .child(bound_field(
-                "Role",
-                "trigger-input-role",
-                &form.role,
-                "implementer",
-                &focus.role,
-                cx,
-                |form, text| text.clone_into(&mut form.role),
-            ))
+            .child(workspace_picker_field(form, model, cx))
+            .child(role_picker_field(form, cx))
             .child(prompt_field(form, focus, cx))
             .child(when_fields(form, model, focus, fonts, window, cx))
             .child(archive_toggle(form, window, cx)),
-        TriggerKind::PrWatch => card
-            .child(session_picker_field(form, model, focus, cx))
-            .child(bound_field(
-                "Pull request",
-                "trigger-input-pr",
-                &form.pr_input,
-                "#535, owner/repo#535 or URL",
-                &focus.pr_number,
-                cx,
-                |form, text| {
-                    text.clone_into(&mut form.pr_input);
-                    if let Some((repo, num)) =
-                        crate::model::triggers::parse_pr_reference(text, form.repo.trim())
-                    {
-                        form.repo = repo;
-                        form.pr_number = num.to_string();
-                    }
-                },
-            )),
+        TriggerKind::PrWatch => {
+            card.child(session_picker_field(form, model, cx))
+                .child(bound_field(
+                    "Pull request",
+                    "trigger-input-pr",
+                    &form.pr_input,
+                    "#535, owner/repo#535 or URL",
+                    &focus.pr_number,
+                    cx,
+                    |form, text| {
+                        text.clone_into(&mut form.pr_input);
+                        if let Some((repo, num)) =
+                            crate::model::triggers::parse_pr_reference(text, form.repo.trim())
+                        {
+                            form.repo = repo;
+                            form.pr_number = num.to_string();
+                        }
+                    },
+                ))
+        }
     };
 
     // Collapsible "More options": Maximum runs and Mode
@@ -240,120 +234,6 @@ pub(super) fn render_dialog(
         .child(card)
 }
 
-fn session_picker_field(
-    form: &CreateTriggerForm,
-    model: &TriggersViewModel,
-    focus: &TriggersFocus,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    let mut field = bound_field(
-        "Session",
-        "trigger-input-target",
-        &form.target_id,
-        "Pick a Session",
-        &focus.target_id,
-        cx,
-        |form, text| text.clone_into(&mut form.target_id),
-    );
-    if !model.session_titles.is_empty() {
-        let pills = model.session_titles.iter().take(6).map(|(id, title)| {
-            let sid = id.clone();
-            let selected = form.target_id == *id;
-            div()
-                .id(SharedString::from(format!("trigger-pick-session-{id}")))
-                .px(unit(8.0))
-                .h(unit(26.0))
-                .rounded(unit(7.0))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(unit(11.5))
-                .bg(if selected {
-                    colors::ACCENT_PILL_BG.to_hsla()
-                } else {
-                    colors::BG_INPUT.to_hsla()
-                })
-                .border_1()
-                .border_color(if selected {
-                    colors::ACCENT_BORDER.to_hsla()
-                } else {
-                    colors::BORDER.to_hsla()
-                })
-                .text_color(if selected {
-                    colors::ACCENT_TEXT.to_hsla()
-                } else {
-                    colors::TEXT_2.to_hsla()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(form) = &mut this.model.create_form {
-                        form.target_id.clone_from(&sid);
-                        cx.notify();
-                    }
-                }))
-                .child(title.clone())
-        });
-        field = field.child(div().flex().flex_wrap().gap(unit(6.0)).children(pills));
-    }
-    field
-}
-
-fn workspace_picker_field(
-    form: &CreateTriggerForm,
-    model: &TriggersViewModel,
-    focus: &TriggersFocus,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    let mut field = bound_field(
-        "Workspace",
-        "trigger-input-target",
-        &form.target_id,
-        "Pick a Workspace",
-        &focus.target_id,
-        cx,
-        |form, text| text.clone_into(&mut form.target_id),
-    );
-    if !model.workspace_names.is_empty() {
-        let pills = model.workspace_names.iter().take(6).map(|(id, name)| {
-            let wid = id.clone();
-            let selected = form.target_id == *id;
-            div()
-                .id(SharedString::from(format!("trigger-pick-ws-{id}")))
-                .px(unit(8.0))
-                .h(unit(26.0))
-                .rounded(unit(7.0))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(unit(11.5))
-                .bg(if selected {
-                    colors::ACCENT_PILL_BG.to_hsla()
-                } else {
-                    colors::BG_INPUT.to_hsla()
-                })
-                .border_1()
-                .border_color(if selected {
-                    colors::ACCENT_BORDER.to_hsla()
-                } else {
-                    colors::BORDER.to_hsla()
-                })
-                .text_color(if selected {
-                    colors::ACCENT_TEXT.to_hsla()
-                } else {
-                    colors::TEXT_2.to_hsla()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(form) = &mut this.model.create_form {
-                        form.target_id.clone_from(&wid);
-                        cx.notify();
-                    }
-                }))
-                .child(name.clone())
-        });
-        field = field.child(div().flex().flex_wrap().gap(unit(6.0)).children(pills));
-    }
-    field
-}
-
 fn when_fields(
     form: &CreateTriggerForm,
     model: &TriggersViewModel,
@@ -410,46 +290,75 @@ fn when_fields(
         .child(segmented);
 
     if form.rule_mode != TriggerRuleMode::OnUsageLimitReset {
-        let (label, placeholder) = match form.rule_mode {
-            TriggerRuleMode::Cron => ("Cron expression (5 fields)", "0 * * * *"),
-            TriggerRuleMode::At => ("Unix timestamp (seconds)", "1800000000"),
-            TriggerRuleMode::OnUsageLimitReset => ("", ""),
-        };
-        group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
-            label,
-            "trigger-input-rule",
-            &form.rule_value,
-            placeholder,
-            &focus.rule_value,
-            cx,
-            |form, text| text.clone_into(&mut form.rule_value),
-        )));
+        if form.rule_mode == TriggerRuleMode::Cron {
+            let preset_open = form.open_picker == Some(TriggerPicker::Repeat);
+            let preset_label = if form.custom_cron {
+                "Cron…".to_owned()
+            } else {
+                REPEAT_PRESETS
+                    .iter()
+                    .find(|(_, cron)| *cron == form.rule_value.trim())
+                    .map_or_else(|| "Cron…".to_owned(), |(label, _)| (*label).to_owned())
+            };
+            group = group.child(dropdown_shell(
+                "Repeat",
+                "trigger-picker-repeat",
+                TriggerPicker::Repeat,
+                preset_label,
+                false,
+                preset_open,
+                cx,
+            ));
+            if preset_open {
+                let mut items: Vec<(String, bool, String)> = REPEAT_PRESETS
+                    .iter()
+                    .map(|(label, cron)| {
+                        (
+                            (*cron).to_owned(),
+                            !form.custom_cron && form.rule_value.trim() == *cron,
+                            (*label).to_owned(),
+                        )
+                    })
+                    .collect();
+                items.push(("__cron__".to_owned(), form.custom_cron, "Cron…".to_owned()));
+                group = group.child(dropdown_menu(
+                    "trigger-picker-repeat-menu",
+                    items,
+                    cx,
+                    |form, value| {
+                        if value == "__cron__" {
+                            form.custom_cron = true;
+                        } else {
+                            form.custom_cron = false;
+                            form.rule_value = value;
+                        }
+                    },
+                ));
+            }
+            if form.custom_cron {
+                group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
+                    "Cron expression (5 fields)",
+                    "trigger-input-rule",
+                    &form.rule_value,
+                    "0 * * * *",
+                    &focus.rule_value,
+                    cx,
+                    |form, text| text.clone_into(&mut form.rule_value),
+                )));
+            }
+        } else {
+            group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
+                "Unix timestamp (seconds)",
+                "trigger-input-rule",
+                &form.rule_value,
+                "1800000000",
+                &focus.rule_value,
+                cx,
+                |form, text| text.clone_into(&mut form.rule_value),
+            )));
+        }
 
-        let preview = form
-            .build_request()
-            .ok()
-            .and_then(|req| match req {
-                crate::model::triggers::CreateTriggerRequest::Heartbeat(h) => Some(
-                    format_trigger_time(
-                        &h.trigger,
-                        Some(&form.timezone),
-                        &model.client_timezone,
-                        None,
-                    )
-                    .0,
-                ),
-                crate::model::triggers::CreateTriggerRequest::Schedule(s) => Some(
-                    format_trigger_time(
-                        &s.trigger,
-                        Some(&form.timezone),
-                        &model.client_timezone,
-                        None,
-                    )
-                    .0,
-                ),
-                crate::model::triggers::CreateTriggerRequest::PrWatch(_) => None,
-            })
-            .unwrap_or_else(|| "—".to_owned());
+        let preview = form.preview_when(&model.client_timezone);
 
         let zone_link = div()
             .id("trigger-zone-link")
@@ -484,59 +393,6 @@ fn when_fields(
 
     let _ = window;
     group
-}
-
-fn render_zone_picker(
-    form: &CreateTriggerForm,
-    model: &TriggersViewModel,
-    cx: &mut Context<TriggersPage>,
-) -> gpui::Stateful<Div> {
-    let mut zones: Vec<String> = vec![model.client_timezone.clone()];
-    for z in COMMON_TIMEZONES {
-        if !zones.iter().any(|existing| existing == z) {
-            zones.push((*z).to_owned());
-        }
-    }
-    div()
-        .id("trigger-zone-picker")
-        .debug_selector(|| "trigger-zone-picker".into())
-        .p(unit(6.0))
-        .rounded(unit(10.0))
-        .bg(colors::BG_POPOVER.to_hsla())
-        .border_1()
-        .border_color(colors::BORDER_POPOVER.to_hsla())
-        .max_h(unit(140.0))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .children(zones.into_iter().enumerate().map(|(idx, zone)| {
-            let selected = form.timezone == zone;
-            let z_assign = zone.clone();
-            div()
-                .id(SharedString::from(format!("trigger-zone-opt-{idx}")))
-                .h(unit(26.0))
-                .px(unit(8.0))
-                .rounded(unit(6.0))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(unit(12.0))
-                .when(selected, |el| el.bg(colors::BG_SELECTED.to_hsla()))
-                .text_color(if selected {
-                    colors::TEXT.to_hsla()
-                } else {
-                    colors::TEXT_2.to_hsla()
-                })
-                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(form) = &mut this.model.create_form {
-                        form.timezone.clone_from(&z_assign);
-                        form.zone_picker_open = false;
-                        cx.notify();
-                    }
-                }))
-                .child(zone)
-        }))
 }
 
 fn more_options_section(

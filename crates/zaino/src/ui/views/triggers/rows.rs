@@ -11,8 +11,8 @@ use crate::assets::FontFamilies;
 use crate::daemon_client::{TriggerAction, TriggerKind};
 use crate::model::triggers::{
     TriggerDot, TriggerKey, TriggerSortBucket, TriggerStateView, TriggersViewModel,
-    format_trigger_time, heartbeat_state, pr_watch_state, pr_watch_time_text, schedule_state,
-    trigger_time_tooltip,
+    format::usage_wait_harness_name, format_trigger_time, heartbeat_state, pr_watch_state,
+    pr_watch_time_text, schedule_state, trigger_time_tooltip,
 };
 use crate::theme::{colors, tabular_figures, unit};
 use crate::ui::components::{Button, button};
@@ -124,11 +124,12 @@ fn heartbeat_row_item<'a>(
     let key = TriggerKey::new(TriggerKind::Heartbeat, &item.id);
     let (name, name_found) = model.session_title(&item.config.session_id);
     let first_line = item.config.prompt.lines().next().unwrap_or("").to_owned();
+    let harness_name = usage_wait_harness_name(item.usage_wait.as_ref());
     let (time_text, time_is_mono) = format_trigger_time(
         &item.config.trigger,
         item.config.timezone.as_deref(),
         &model.client_timezone,
-        None,
+        harness_name.as_deref(),
     );
     let time_tooltip = trigger_time_tooltip(
         &item.config.trigger,
@@ -167,11 +168,12 @@ fn schedule_row_item<'a>(
     let key = TriggerKey::new(TriggerKind::Schedule, &item.id);
     let (ws_name, found) = model.workspace_name(&item.config.workspace_id);
     let first_line = item.config.prompt.lines().next().unwrap_or("").to_owned();
+    let harness_name = usage_wait_harness_name(item.usage_wait.as_ref());
     let (time_text, time_is_mono) = format_trigger_time(
         &item.config.trigger,
         item.config.timezone.as_deref(),
         &model.client_timezone,
-        None,
+        harness_name.as_deref(),
     );
     let time_tooltip = trigger_time_tooltip(
         &item.config.trigger,

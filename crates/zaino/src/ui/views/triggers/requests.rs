@@ -34,6 +34,7 @@ impl TriggersPage {
         match target {
             TriggerNoticeTarget::Trigger(key) => {
                 self.model.expanded = Some(key.clone());
+                self.details_opened_at = Some(cx.background_executor().now());
                 self.load_history(key, cx);
                 cx.notify();
             }

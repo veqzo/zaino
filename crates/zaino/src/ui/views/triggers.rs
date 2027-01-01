@@ -3,6 +3,8 @@
 mod create_form;
 mod details;
 mod header;
+mod motion;
+mod pickers;
 mod requests;
 mod rows;
 
@@ -47,6 +49,8 @@ pub(crate) struct TriggersPage {
     client_generation: u64,
     request_shown_at: BTreeMap<String, (String, Instant)>,
     changed_request_notice: Option<String>,
+    pub(super) details_opened_at: Option<Instant>,
+    pub(super) countdown_active: bool,
     fonts: FontFamilies,
     runtime: Arc<Runtime>,
 }
@@ -62,6 +66,8 @@ impl TriggersPage {
             client_generation: 0,
             request_shown_at: BTreeMap::new(),
             changed_request_notice: None,
+            details_opened_at: None,
+            countdown_active: false,
             fonts,
             runtime,
         }
@@ -547,17 +553,6 @@ impl TriggersPage {
         cx.notify();
     }
 
-    pub(crate) fn toggle_history(&mut self, kind: TriggerKind, id: String, cx: &mut Context<Self>) {
-        let key = TriggerKey::new(kind, id);
-        if self.model.expanded.as_ref() == Some(&key) {
-            self.model.expanded = None;
-            cx.notify();
-            return;
-        }
-        self.model.expanded = Some(key.clone());
-        self.load_history(key, cx);
-    }
-
     fn load_history(&mut self, key: TriggerKey, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             cx.notify();
@@ -692,6 +687,17 @@ impl Render for TriggersPage {
         if self.model.is_empty() && self.model.load_error.is_none() {
             column = column.child(header::render_empty_state());
         } else {
+            motion::ensure_countdown_timer(&mut self.countdown_active, window, cx);
+            let animate = motion::should_animate(window, cx);
+            let (_, active) = motion::eased_progress(
+                self.details_opened_at,
+                now_instant,
+                motion::DETAILS_DURATION,
+                animate,
+            );
+            if active {
+                window.request_animation_frame();
+            }
             let hb = rows::collect_heartbeat_items(&self.model, now_secs);
             let sc = rows::collect_schedule_items(&self.model, now_secs);
             let pw = rows::collect_pr_watch_items(&self.model, now_secs);

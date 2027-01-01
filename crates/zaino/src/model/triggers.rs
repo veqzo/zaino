@@ -80,6 +80,27 @@ pub(crate) enum CreateTriggerRequest {
     PrWatch(PrWatchCreate),
 }
 
+/// Which closed dropdown picker is currently open in the trigger dialog (§18.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TriggerPicker {
+    Session,
+    Workspace,
+    Role,
+    Repeat,
+}
+
+/// Built-in Role options for the Schedule Role picker (§18.7, §4.6).
+pub(crate) const ROLE_PRESETS: [&str; 4] = ["planner", "implementer", "explorer", "reviewer"];
+
+/// Repeat preset `(label, cron)` entries for the trigger dialog (§18.7).
+pub(crate) const REPEAT_PRESETS: [(&str, &str); 5] = [
+    ("Every 15 min", "*/15 * * * *"),
+    ("Every hour", "0 * * * *"),
+    ("Daily at 02:00", "0 2 * * *"),
+    ("Weekdays at 02:00", "0 2 * * 1-5"),
+    ("Weekly (Mon 02:00)", "0 2 * * 1"),
+];
+
 /// State of the create / edit trigger dialog (§18.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -101,6 +122,8 @@ pub(crate) struct CreateTriggerForm {
     pub(crate) rule_value: String,
     pub(crate) timezone: String,
     pub(crate) zone_picker_open: bool,
+    pub(crate) open_picker: Option<TriggerPicker>,
+    pub(crate) custom_cron: bool,
     pub(crate) more_options_open: bool,
     pub(crate) max_runs: String,
     pub(crate) auto_archive: bool,
@@ -124,6 +147,8 @@ impl CreateTriggerForm {
             rule_value: "0 * * * *".to_owned(),
             timezone,
             zone_picker_open: false,
+            open_picker: None,
+            custom_cron: false,
             more_options_open: false,
             max_runs: match kind {
                 TriggerKind::Schedule => String::new(),
@@ -137,6 +162,8 @@ impl CreateTriggerForm {
 
     pub(crate) fn from_heartbeat(item: &Heartbeat, client_tz: &str) -> Self {
         let (rule_mode, rule_value) = split_time_trigger(&item.config.trigger);
+        let custom_cron = rule_mode == TriggerRuleMode::Cron
+            && !REPEAT_PRESETS.iter().any(|(_, cron)| *cron == rule_value);
         Self {
             kind: TriggerKind::Heartbeat,
             editing_id: Some(item.id.clone()),
@@ -156,6 +183,8 @@ impl CreateTriggerForm {
                 .filter(|z| !z.trim().is_empty())
                 .unwrap_or_else(|| client_tz.to_owned()),
             zone_picker_open: false,
+            open_picker: None,
+            custom_cron,
             more_options_open: false,
             max_runs: item.config.max_runs.to_string(),
             auto_archive: true,
@@ -166,6 +195,8 @@ impl CreateTriggerForm {
 
     pub(crate) fn from_schedule(item: &Schedule, client_tz: &str) -> Self {
         let (rule_mode, rule_value) = split_time_trigger(&item.config.trigger);
+        let custom_cron = rule_mode == TriggerRuleMode::Cron
+            && !REPEAT_PRESETS.iter().any(|(_, cron)| *cron == rule_value);
         Self {
             kind: TriggerKind::Schedule,
             editing_id: Some(item.id.clone()),
@@ -185,6 +216,8 @@ impl CreateTriggerForm {
                 .filter(|z| !z.trim().is_empty())
                 .unwrap_or_else(|| client_tz.to_owned()),
             zone_picker_open: false,
+            open_picker: None,
+            custom_cron,
             more_options_open: false,
             max_runs: item
                 .config
@@ -211,11 +244,21 @@ impl CreateTriggerForm {
             rule_value: String::new(),
             timezone: client_tz.to_owned(),
             zone_picker_open: false,
+            open_picker: None,
+            custom_cron: false,
             more_options_open: false,
             max_runs: item.config.max_runs.to_string(),
             auto_archive: true,
             error: None,
             submitting: false,
+        }
+    }
+
+    /// Formats the dialog's `"Next:"` preview directly from the trigger rule (§18.7).
+    pub(crate) fn preview_when(&self, client_tz: &str) -> String {
+        match self.parse_time_trigger() {
+            Ok(trigger) => format_trigger_time(&trigger, Some(&self.timezone), client_tz, None).0,
+            Err(_) => "—".to_owned(),
         }
     }
 

@@ -16,6 +16,26 @@ use super::{TriggersEvent, TriggersPage, error_line};
 const INITIAL_RUNS_LIMIT: usize = 10;
 const PROMPT_PREVIEW_LINES: usize = 6;
 
+impl TriggersPage {
+    pub(crate) fn toggle_history(
+        &mut self,
+        kind: crate::daemon_client::TriggerKind,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = crate::model::triggers::TriggerKey::new(kind, id);
+        if self.model.expanded.as_ref() == Some(&key) {
+            self.model.expanded = None;
+            self.details_opened_at = None;
+            cx.notify();
+            return;
+        }
+        self.model.expanded = Some(key.clone());
+        self.details_opened_at = Some(cx.background_executor().now());
+        self.load_history(key, cx);
+    }
+}
+
 pub(super) fn render_details(
     item: &RowItem<'_>,
     model: &TriggersViewModel,

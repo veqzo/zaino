@@ -490,39 +490,32 @@ impl SessionManager {
     pub(crate) async fn archive(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         self.wait_loaded().await?;
         let _tree = self.tree.lock().await;
-        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
-        let mut children = HashMap::<String, Vec<String>>::new();
-        for entry in entries {
-            let record = entry.record.lock().await;
-            if !record.dto.archived
-                && let Some(parent) = &record.parent_id
-            {
-                children
-                    .entry(parent.clone())
-                    .or_default()
-                    .push(record.dto.id.clone());
-            }
-        }
-        let mut tree = vec![session_id.to_owned()];
-        let mut index = 0;
-        while index < tree.len() {
-            if let Some(ids) = children.remove(&tree[index]) {
-                tree.extend(ids);
-            }
-            index += 1;
-        }
+        let tree = self.session_tree(session_id).await;
+        self.archive_tree(session_id, &tree, false).await
+    }
+
+    async fn archive_tree(
+        &self,
+        session_id: &str,
+        tree: &[String],
+        lifecycles_locked: bool,
+    ) -> Result<SessionDto, SessionError> {
         // Stop descendants first. A cleanup error must not leave siblings live.
         let mut failure = None;
         for id in tree.iter().skip(1).rev() {
-            if let Err(error) = self.archive_one(id).await {
+            if let Err(error) = self.archive_one(id, lifecycles_locked).await {
                 failure = Some(error);
             }
         }
-        let dto = self.archive_one(session_id).await?;
+        let dto = self.archive_one(session_id, lifecycles_locked).await?;
         failure.map_or(Ok(dto), Err)
     }
 
-    async fn archive_one(&self, session_id: &str) -> Result<SessionDto, SessionError> {
+    async fn archive_one(
+        &self,
+        session_id: &str,
+        lifecycle_locked: bool,
+    ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
         // The archive appends an event, so the log must be readable or damaged.
         match self.loaded(&entry).await {
@@ -530,7 +523,11 @@ impl SessionManager {
             Err(error) => return Err(error),
         }
         entry.cancel.cancel();
-        let _lifecycle = entry.lifecycle.lock().await;
+        let _lifecycle = if lifecycle_locked {
+            None
+        } else {
+            Some(entry.lifecycle.lock().await)
+        };
         let config_dir = self
             .store
             .config_dir(session_id)

@@ -5,8 +5,10 @@ use crate::{
     session::{SessionError, SessionManager},
 };
 mod clock;
+mod registry;
 use clock::next_time;
 pub(super) use clock::{Clock, SystemClock};
+use registry::load_registry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -19,6 +21,7 @@ use zaino_protocol::{
     Method, RunOutcome, ScheduleCreate, ScheduleResult, TimeTrigger,
 };
 
+const RETAINED_LIMIT: &str = "5 retained worktrees. Archive a worktree before resuming";
 const MAX_SCHEDULES: usize = 10;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,31 +31,6 @@ enum Target {
     Schedule(ScheduleCreate),
 }
 impl Target {
-    fn validate(&self) -> Result<(), Error> {
-        let prompt = match self {
-            Self::Session(c) => {
-                if !(1..=1000).contains(&c.max_runs) || c.session_id.trim().is_empty() {
-                    return Err(Error::invalid_params(
-                        "Session and max_runs between 1 and 1000 required",
-                    ));
-                }
-                &c.prompt
-            }
-            Self::Schedule(c) => {
-                if c.role.trim().is_empty() {
-                    return Err(Error::invalid_params("Role required"));
-                }
-                &c.prompt
-            }
-        };
-        if prompt.trim().is_empty() || prompt.len() > 32 * 1024 {
-            return Err(Error::invalid_params(
-                "Expected a nonempty prompt of at most 32 KiB",
-            ));
-        }
-        Ok(())
-    }
-
     fn schedule(&self) -> bool {
         matches!(self, Self::Schedule(_))
     }
@@ -388,7 +366,8 @@ impl Registry {
             .position(|e| e.item.id == id && e.item.config.schedule() == schedule)
             .ok_or_else(|| Error::invalid_params("unknown trigger"))?;
         if method == Method::ScheduleResume
-            && self.entries[index].item.pause_reason.as_deref() == Some("manual")
+            && !self.entries[index].active()
+            && self.entries[index].paused_for.is_none()
         {
             self.check_capacity()?;
         }
@@ -488,6 +467,7 @@ struct Engine<C> {
     path: PathBuf,
     registry: Registry,
     usage: Option<Arc<UsageManager>>,
+    sessions: Option<Arc<SessionManager>>,
 }
 
 impl<C: Clock> Engine<C> {
@@ -498,6 +478,12 @@ impl<C: Clock> Engine<C> {
             Operation::Create(config, target) => updated.create(config, target, now)?,
             Operation::Request(method, params) => {
                 let reply = updated.apply(method, params, now)?;
+                if method == Method::ScheduleResume
+                    && let Some(id) = reply["id"].as_str()
+                    && self.sessions.as_ref().is_some_and(|s| s.retained_limit(id))
+                {
+                    return Err(Error::invalid_params(RETAINED_LIMIT));
+                }
                 if matches!(
                     method,
                     Method::HeartbeatHistory
@@ -585,6 +571,15 @@ impl<C: Clock> Engine<C> {
                 .find(|e| e.item.id == run.heartbeat)
         {
             entry.finish(run.scheduled_at, delivery);
+            if entry.item.config.schedule()
+                && self
+                    .sessions
+                    .as_ref()
+                    .is_some_and(|s| s.retained_limit(&run.heartbeat))
+            {
+                entry.paused_for = None;
+                entry.item.pause_reason = Some(RETAINED_LIMIT.into());
+            }
             return true;
         }
         false
@@ -621,6 +616,19 @@ impl<C: Clock> Engine<C> {
     ) -> anyhow::Result<()> {
         let item = &self.registry.entries[index].item;
         let busy = running.values().any(|r| r.heartbeat == item.id);
+        if !busy
+            && item.config.schedule()
+            && self
+                .sessions
+                .as_ref()
+                .is_some_and(|s| s.retained_limit(&item.id))
+        {
+            let mut updated = self.registry.clone();
+            updated.entries[index].item.pause_reason = Some(RETAINED_LIMIT.into());
+            updated.save(self.path.clone()).await?;
+            self.registry = updated;
+            return Ok(());
+        }
         self.reserve(index, at, busy).await?;
         if !busy {
             let item = &self.registry.entries[index].item;
@@ -753,6 +761,7 @@ pub(super) async fn start(
         "Usage listener already started"
     );
     let engine = Engine {
+        sessions: Some(sessions.clone()),
         usage: Some(usage),
         clock,
         path,
@@ -765,63 +774,6 @@ pub(super) async fn start(
         }),
     );
     Ok((Handle(tx), task))
-}
-
-async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::Result<Registry> {
-    let mut registry: Registry = match tokio::fs::symlink_metadata(&path).await {
-        Ok(meta) if meta.is_file() => serde_json::from_slice(&tokio::fs::read(&path).await?)?,
-        Ok(_) => anyhow::bail!("expected a regular Heartbeat file"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
-        Err(e) => return Err(e.into()),
-    };
-    anyhow::ensure!(
-        registry
-            .entries
-            .iter()
-            .filter(|e| !e.item.config.schedule())
-            .count()
-            <= 50
-    );
-    let mut changed = false;
-    let mut ids = std::collections::HashSet::new();
-    for entry in &mut registry.entries {
-        entry
-            .item
-            .config
-            .validate()
-            .map_err(|_| anyhow::anyhow!("invalid trigger"))?;
-        anyhow::ensure!(
-            ids.insert(entry.item.id.clone()) && entry.item.id.parse::<u64>()? <= registry.last_id
-        );
-        if matches!(entry.item.config.trigger(), TimeTrigger::Cron(_)) {
-            next_time(entry.item.config.trigger(), now)
-                .map_err(|_| anyhow::anyhow!("invalid cron"))?;
-        }
-        if entry.history.len() > 100 {
-            entry.history.drain(..entry.history.len() - 100);
-            changed = true;
-        }
-        if entry.item.runs >= entry.item.config.max_runs() && entry.item.pause_reason.is_none() {
-            entry.item.pause_reason = Some("run cap reached".into());
-            changed = true;
-        }
-        if !entry.active() || entry.reset_target.is_some() {
-            continue;
-        }
-        if entry.item.next_run.is_some_and(|at| at <= now)
-            || (entry.item.next_run.is_none()
-                && matches!(entry.item.config.trigger(), TimeTrigger::Cron(_)))
-        {
-            entry
-                .advance(now)
-                .map_err(|_| anyhow::anyhow!("invalid stored Heartbeat"))?;
-            changed = true;
-        }
-    }
-    if changed {
-        registry.save(path.to_owned()).await?;
-    }
-    Ok(registry)
 }
 
 #[cfg(test)]
@@ -857,6 +809,7 @@ mod tests {
             clock,
             Engine {
                 clock: rx,
+                sessions: None,
                 usage: None,
                 path,
                 registry,

@@ -91,6 +91,31 @@ fn last_result(events: &[SessionEventEnvelope]) -> Option<String> {
 }
 
 impl SessionManager {
+    pub(super) async fn session_tree(&self, session_id: &str) -> Vec<String> {
+        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        let mut children = HashMap::<String, Vec<String>>::new();
+        for entry in entries {
+            let record = entry.record.lock().await;
+            if !record.dto.archived
+                && let Some(parent) = &record.parent_id
+            {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(record.dto.id.clone());
+            }
+        }
+        let mut tree = vec![session_id.to_owned()];
+        let mut index = 0;
+        while index < tree.len() {
+            if let Some(ids) = children.remove(&tree[index]) {
+                tree.extend(ids);
+            }
+            index += 1;
+        }
+        tree
+    }
+
     pub(super) fn release_child_slot(&self, id: u64) {
         self.reserved_children
             .lock()

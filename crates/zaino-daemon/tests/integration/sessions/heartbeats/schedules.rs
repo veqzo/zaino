@@ -160,6 +160,19 @@ async fn preserve_checkout(reason: &str) -> anyhow::Result<()> {
     .await?;
     let runs = history(&mut ws, &item["id"], 2).await?;
     assert_eq!(runs[0]["schedule"]["archive"], reason, "{runs}");
+    let stopped = send_rpc(
+        &mut ws,
+        43,
+        METHOD_SESSION_SET_MODE,
+        Some(json!({"session_id":event["session_id"],"mode_id":"default"})),
+    )
+    .await?;
+    assert!(
+        stopped["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no running Harness")),
+        "{stopped}"
+    );
     assert!(path.join(".git").is_file());
     if reason == "uncommitted changes" {
         assert_eq!(std::fs::read(path.join("draft"))?, b"preserve");
@@ -260,6 +273,33 @@ async fn schedule_denies_interactive_permission_and_cleans_up() -> anyhow::Resul
         "{runs}"
     );
     assert_eq!(runs[0]["schedule"]["archive"], "archived", "{runs}");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn five_retained_checkouts_pause_schedule() -> anyhow::Result<()> {
+    let (clock, h, mut ws, mut params) = setup("echo").await?;
+    params["auto_archive"] = json!(false);
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    for tick in 1..=5 {
+        clock.send(START + 60 * tick)?;
+        history(&mut ws, &item["id"], usize::try_from(tick)?).await?;
+    }
+    let list = rpc(&mut ws, METHOD_SCHEDULE_LIST, json!({})).await?;
+    assert!(
+        list[0]["pause_reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("5 retained worktrees"))
+    );
+    let resume = send_rpc(
+        &mut ws,
+        43,
+        METHOD_SCHEDULE_RESUME,
+        Some(json!({"id":item["id"]})),
+    )
+    .await?;
+    assert_eq!(resume["error"]["code"], INVALID_PARAMS);
     h.handle.shutdown().await;
     Ok(())
 }

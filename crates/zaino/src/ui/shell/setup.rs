@@ -518,6 +518,23 @@ impl ZainoShell {
                 triggers::TriggersEvent::Toast { text, is_error } => {
                     shell.show_toast(text.clone(), *is_error, cx);
                 }
+                triggers::TriggersEvent::OpenSession(session_id) => {
+                    if shell
+                        .workspace_shell
+                        .model
+                        .session_record(session_id)
+                        .is_some()
+                    {
+                        let id = session_id.clone();
+                        shell.change_workspace_tabs(cx, |model| model.open_session(&id, false));
+                    } else {
+                        shell.show_toast("Session not found.".to_owned(), true, cx);
+                    }
+                }
+                triggers::TriggersEvent::WaitingCountChanged => {
+                    shell.publish_sidebar_model(cx);
+                    cx.notify();
+                }
             },
         )
         .detach();

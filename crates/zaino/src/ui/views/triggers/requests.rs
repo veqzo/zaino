@@ -1,0 +1,252 @@
+//! Schedule request approval cards (`DESIGN.md` §18.5).
+
+use std::time::{Duration, Instant};
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
+};
+use zaino_protocol::ScheduleRequest;
+
+use crate::model::triggers::{
+    TriggersViewModel, escape_hidden_chars, format_request_time,
+};
+use crate::theme::{colors, layout, tabular_figures, unit};
+use crate::ui::components::{Button, button};
+
+use super::{TriggersEvent, TriggersPage};
+
+pub(super) const APPROVE_GUARD: Duration = Duration::from_millis(500);
+
+pub(super) fn render_waiting_section(
+    model: &TriggersViewModel,
+    shown_at: &std::collections::BTreeMap<String, (String, Instant)>,
+    changed_notice: Option<&str>,
+    now: Instant,
+    connected: bool,
+    window: &mut Window,
+    cx: &mut Context<TriggersPage>,
+) -> Option<Div> {
+    if model.snapshot.schedule_requests.is_empty() {
+        return None;
+    }
+    let count = model.snapshot.schedule_requests.len();
+    let cap_reached = model.schedule_cap_reached();
+    let mut section = div()
+        .debug_selector(|| "triggers-waiting-section".into())
+        .flex()
+        .flex_col()
+        .gap(unit(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(unit(8.0))
+                .child(
+                    div()
+                        .text_size(unit(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(colors::TEXT_MUTED.to_hsla())
+                        .child("WAITING FOR APPROVAL"),
+                )
+                .child(
+                    div()
+                        .text_size(unit(10.5))
+                        .font_features(tabular_figures())
+                        .text_color(colors::TEXT_MUTED.to_hsla())
+                        .child(count.to_string()),
+                ),
+        );
+
+    for (index, req) in model.snapshot.schedule_requests.iter().enumerate() {
+        let is_first = index == 0;
+        let guard_ready = shown_at
+            .get(&req.id)
+            .is_some_and(|(hash, seen)| hash == &req.content_hash && now.duration_since(*seen) >= APPROVE_GUARD);
+        let changed = changed_notice == Some(req.id.as_str());
+        section = section.child(render_request_card(
+            req,
+            model,
+            is_first,
+            guard_ready,
+            changed,
+            cap_reached,
+            connected,
+            window,
+            cx,
+        ));
+    }
+
+    Some(section)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Renders one Schedule request card with its approval guard state"
+)]
+fn render_request_card(
+    req: &ScheduleRequest,
+    model: &TriggersViewModel,
+    is_first: bool,
+    guard_ready: bool,
+    changed: bool,
+    cap_reached: Option<u32>,
+    connected: bool,
+    window: &mut Window,
+    cx: &mut Context<TriggersPage>,
+) -> Div {
+    let time_heading = format_request_time(
+        &req.config.trigger,
+        req.config.timezone.as_deref(),
+        &model.client_timezone,
+    );
+    let (ws_name, _) = model.workspace_name(&req.config.workspace_id);
+    let archive_text = if req.config.auto_archive {
+        "archives when done"
+    } else {
+        "keeps the Workspace"
+    };
+    let meta = format!("{ws_name} · {} · {archive_text}", req.config.role);
+    let (asker_name, asker_exists) = model.session_title(&req.requested_by);
+    let prompt_safe = escape_hidden_chars(&req.config.prompt);
+    let busy = model.busy_request.as_deref() == Some(req.id.as_str());
+    let approve_enabled = connected && !busy && guard_ready && cap_reached.is_none();
+    let deny_enabled = connected && !busy;
+
+    let req_id_approve = req.id.clone();
+    let req_hash_approve = req.content_hash.clone();
+    let req_id_deny = req.id.clone();
+    let asker_id = req.requested_by.clone();
+    let card_id = req.id.clone();
+    let selector_id = req.id.clone();
+    let approve_sel = req.id.clone();
+    let deny_sel = req.id.clone();
+
+    let card_err = model
+        .request_error
+        .as_ref()
+        .filter(|(id, _)| id == &req.id)
+        .map(|(_, msg)| msg.clone());
+
+    let mut asker_row = div()
+        .id(SharedString::from(format!("request-asker-{card_id}")))
+        .text_size(unit(12.0))
+        .text_color(colors::TEXT_MUTED.to_hsla())
+        .child(format!("Asked by {asker_name}"));
+    if asker_exists {
+        asker_row = asker_row
+            .cursor_pointer()
+            .hover(|s| s.text_color(colors::TEXT_2.to_hsla()))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(TriggersEvent::OpenSession(asker_id.clone()));
+            }));
+    }
+
+    div()
+        .debug_selector(move || format!("schedule-request-card-{selector_id}"))
+        .p(unit(16.0))
+        .rounded(unit(layout::CARD_RADIUS))
+        .bg(colors::BG_CARD.to_hsla())
+        .border_1()
+        .border_color(colors::PERMISSION_BORDER_PENDING.to_hsla())
+        .flex()
+        .flex_col()
+        .gap(unit(8.0))
+        .child(
+            div()
+                .text_size(unit(13.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(colors::TEXT.to_hsla())
+                .child(time_heading),
+        )
+        .child(
+            div()
+                .text_size(unit(12.0))
+                .text_color(colors::TEXT_2.to_hsla())
+                .child(meta),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("request-prompt-{}", req.id)))
+                .max_h(unit(220.0))
+                .overflow_y_scroll()
+                .p(unit(10.0))
+                .rounded(unit(9.0))
+                .bg(colors::BG_WINDOW.to_hsla())
+                .border_1()
+                .border_color(colors::BORDER_CARD.to_hsla())
+                .text_size(unit(12.5))
+                .text_color(colors::TEXT_BODY.to_hsla())
+                .child(prompt_safe),
+        )
+        .when(changed, |el| {
+            el.child(
+                div()
+                    .debug_selector(|| "schedule-request-changed".into())
+                    .text_size(unit(12.0))
+                    .text_color(colors::WARNING.to_hsla())
+                    .child("This request changed. Read it again."),
+            )
+        })
+        .when_some(cap_reached, |el, cap| {
+            el.child(
+                div()
+                    .debug_selector(|| "schedule-request-cap".into())
+                    .text_size(unit(12.0))
+                    .text_color(colors::WARNING.to_hsla())
+                    .child(format!("{cap} of {cap} Schedules are active. Pause one first.")),
+            )
+        })
+        .when_some(card_err, |el, msg| el.child(super::error_line(msg)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(unit(12.0))
+                .child(asker_row)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(unit(8.0))
+                        .child(
+                            button(
+                                SharedString::from(format!("request-deny-{}", req.id)),
+                                Button::Bordered,
+                                deny_enabled,
+                                window,
+                                cx,
+                            )
+                            .debug_selector(move || format!("request-deny-{deny_sel}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.deny_request(req_id_deny.clone(), cx);
+                            }))
+                            .child("Deny"),
+                        )
+                        .child(
+                            button(
+                                SharedString::from(format!("request-approve-{}", req.id)),
+                                if is_first {
+                                    Button::Primary
+                                } else {
+                                    Button::Bordered
+                                },
+                                approve_enabled,
+                                window,
+                                cx,
+                            )
+                            .debug_selector(move || format!("request-approve-{approve_sel}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.approve_request(
+                                    req_id_approve.clone(),
+                                    req_hash_approve.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(if busy { "Working…" } else { "Approve" }),
+                        ),
+                ),
+        )
+}

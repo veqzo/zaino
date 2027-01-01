@@ -461,12 +461,32 @@ impl ZainoShell {
         } else {
             None
         };
+        let trigger_pill_el = {
+            let now_secs = i64::try_from(self.clock.read(cx).millis(now) / 1000).unwrap_or(0);
+            crate::ui::trigger_pill::summarize_session_triggers(
+                &self.triggers.read(cx).model,
+                &session.id,
+                now_secs,
+            )
+            .map(|summary| {
+                crate::ui::trigger_pill::render_trigger_pill(&summary).on_click(cx.listener(
+                    |shell, _, window, cx| {
+                        shell.activate_sidebar(
+                            crate::model::SidebarItem::Triggers,
+                            window,
+                            cx,
+                        );
+                    },
+                ))
+            })
+        };
         div()
             .flex()
             .items_center()
             .gap(unit(8.0))
             .mb(unit(8.0))
             .children(self.branch_chip(session))
+            .children(trigger_pill_el)
             .children(pill)
             .children(self.diff_pill(cx))
     }

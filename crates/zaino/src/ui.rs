@@ -21,6 +21,7 @@ pub(crate) mod sync_row;
 pub(crate) mod test_frames;
 pub(crate) mod text_input;
 pub mod title_bar;
+pub(crate) mod trigger_pill;
 pub(crate) mod views;
 
 pub mod agent_config;

@@ -471,10 +471,16 @@ mod schedules;
 
 #[tokio::test]
 async fn damaged_registry_disables_only_triggers() -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _};
     let (clock, h, _, _) = fixture("echo").await?;
     h.handle.shutdown().await;
     let path = h.tmp.path().join("data/heartbeats.json");
     std::fs::write(&path, b"{bad")?;
+    let mut capture = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::sync::Mutex::new(capture.try_clone()?))
+        .finish();
+    let _capture_guard = tracing::subscriber::set_default(subscriber);
     let h = server(h.tmp, false, &clock).await?;
     let (h, mut ws, _) = create_fake(h, "echo", Vec::new()).await?;
     for method in [METHOD_HEARTBEAT_LIST, "schedule.list"] {
@@ -487,6 +493,10 @@ async fn damaged_registry_disables_only_triggers() -> anyhow::Result<()> {
     }
     h.handle.shutdown().await;
     assert_eq!(std::fs::read(path)?, b"{bad");
+    let mut log = String::new();
+    capture.rewind()?;
+    capture.read_to_string(&mut log)?;
+    assert!(log.contains("line 1 column 2"));
     Ok(())
 }
 

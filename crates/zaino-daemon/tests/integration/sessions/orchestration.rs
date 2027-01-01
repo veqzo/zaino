@@ -2125,6 +2125,52 @@ async fn mcp_cleanup_unsafe_checkout() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn child_budget_survives_archive_and_restart() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let home = daemon.tmp.path();
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.lead]\nharness='agy'\n",
+    )?;
+    let activated = send_rpc(&mut ws, 5, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(activated["result"]["active_id"], "team");
+    let child = call(
+        &server,
+        "create_session",
+        json!({"role":"lead","prompt":"first"}),
+    )
+    .await?;
+    forwarded(&mut ws, &parent, "echo:first").await?;
+    let child_server = server_config(home)?;
+    let mut args = json!({"prompt":"wake","trigger":{"at":4_102_444_800_i64},"max_runs":1});
+    let item = call(&child_server, "create_heartbeat", args.clone()).await?;
+    let delete = json!({"id":item["id"]});
+    refused(&server, "delete_heartbeat", delete.clone()).await?;
+    call(&child_server, "delete_heartbeat", delete).await?;
+    call(
+        &server,
+        "archive_session",
+        json!({"session_id":child["id"]}),
+    )
+    .await?;
+    let daemon = daemon.restart().await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let resumed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":parent["id"],"text":"resume"})),
+    )
+    .await?;
+    assert!(resumed["error"].is_null(), "{resumed}");
+    args["max_runs"] = json!(10);
+    let item = call(&server_config(daemon.tmp.path())?, "create_heartbeat", args).await?;
+    assert_eq!(item["config"]["max_runs"], 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_trigger_limits() -> anyhow::Result<()> {
     let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
     let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;

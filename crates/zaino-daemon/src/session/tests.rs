@@ -851,6 +851,10 @@ async fn schedule_waits_for_descendant_and_delivery_receipt() -> anyhow::Result<
         .insert("sess-2".into(), entry.clone());
     let ids = manager.session_tree("sess-1").await;
     assert_eq!(ids, ["sess-1", "sess-2"]);
+    assert_eq!(
+        manager.session_root("sess-2").await.as_deref(),
+        Some("sess-1")
+    );
     let entries = [
         manager.lookup(&ids[0]).await?,
         manager.lookup(&ids[1]).await?,
@@ -866,5 +870,39 @@ async fn schedule_waits_for_descendant_and_delivery_receipt() -> anyhow::Result<
     assert!(super::schedule::schedule_busy(&entries).await);
     entry.record.lock().await.pending_results.clear();
     assert!(!super::schedule::schedule_busy(&entries).await);
+    entries[0].record.lock().await.dto.archived = true;
+    assert_eq!(
+        manager.session_root("sess-2").await.as_deref(),
+        Some("sess-1")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn selection_reply_denies_active_unattended_turn() -> anyhow::Result<()> {
+    let (manager, _tmp, _) = persisted_fixture().await?;
+    let manager = std::sync::Arc::new(manager);
+    let entry = manager.lookup("sess-1").await?;
+    let mut record = entry.record.lock().await;
+    record.dto.mode = Some(test_selection("default", 1, 0));
+    record.active_turn = Some(super::ActiveTurn::default());
+    let mut context = super::Unattended::new(super::Run {
+        heartbeat: "1".into(),
+        scheduled_at: 1,
+    });
+    context.asking = Some("default");
+    record.unattended = Some(context);
+    manager
+        .apply_selection_update(
+            &entry,
+            &mut record,
+            super::acp::SelectionUpdate::Current {
+                kind: super::acp::SelectionKind::Mode,
+                requested: "plan".into(),
+                reported_before: 0,
+            },
+        )
+        .await;
+    assert!(record.unattended.as_ref().is_some_and(|c| c.denied));
     Ok(())
 }

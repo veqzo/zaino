@@ -331,23 +331,7 @@ impl SessionManager {
         let mut catalog_changed = false;
         for count in 1.. {
             catalog_changed |= self.apply_update(&mut guard, notice, &params).await;
-            if guard.active_turn.is_some()
-                && let Some(asking) = guard.unattended.as_ref().and_then(|c| c.asking)
-                && guard
-                    .dto
-                    .mode
-                    .as_ref()
-                    .is_none_or(|m| m.current_id != asking)
-            {
-                self.deny(
-                    &mut guard,
-                    zaino_protocol::DenialReason::AskingModeUnavailable,
-                );
-                let id = guard.dto.id.clone();
-                if self.cancel_active(entry, &mut guard, &id).is_err() {
-                    tracing::warn!("Failed to cancel unattended turn after mode change");
-                }
-            }
+            self.check_unattended_mode(entry, &mut guard);
             if count == MAX_BATCH {
                 break;
             }
@@ -367,9 +351,30 @@ impl SessionManager {
         next
     }
 
+    fn check_unattended_mode(
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
+        guard: &mut SessionRecord,
+    ) {
+        if guard.active_turn.is_some()
+            && let Some(asking) = guard.unattended.as_ref().and_then(|c| c.asking)
+            && guard
+                .dto
+                .mode
+                .as_ref()
+                .is_none_or(|m| m.current_id != asking)
+        {
+            self.deny(guard, zaino_protocol::DenialReason::AskingModeUnavailable);
+            let id = guard.dto.id.clone();
+            if self.cancel_active(entry, guard, &id).is_err() {
+                tracing::warn!("Failed to cancel unattended turn after mode change");
+            }
+        }
+    }
+
     async fn apply_selection(
-        &self,
-        entry: &SessionEntry,
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
         acp: &Arc<AcpClient>,
         change: super::acp::SelectionChange,
     ) {
@@ -383,30 +388,44 @@ impl SessionManager {
         }
         let mut catalog_changed = false;
         if !guard.dto.archived {
-            match change.update {
-                SelectionUpdate::Current {
-                    kind,
-                    requested,
-                    reported_before,
-                } => {
-                    let current = guard.selection_reports.get(&kind).copied().unwrap_or(0);
-                    if current == reported_before {
-                        update_selection(&mut guard, &self.notifications, kind, &requested);
-                    }
-                }
-                SelectionUpdate::ConfigOptions(options) => {
-                    catalog_changed = self
-                        .apply_and_publish_advertisement(
-                            &mut guard,
-                            &serde_json::json!({"configOptions": options}),
-                        )
-                        .await;
-                }
-            }
+            catalog_changed = self
+                .apply_selection_update(entry, &mut guard, change.update)
+                .await;
             drop(change.applied.send(guard.dto.clone()));
         }
         drop(guard);
         self.save_catalogs_if_changed(catalog_changed).await;
+    }
+
+    pub(super) async fn apply_selection_update(
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
+        guard: &mut SessionRecord,
+        update: SelectionUpdate,
+    ) -> bool {
+        let mut catalog_changed = false;
+        match update {
+            SelectionUpdate::Current {
+                kind,
+                requested,
+                reported_before,
+            } => {
+                let current = guard.selection_reports.get(&kind).copied().unwrap_or(0);
+                if current == reported_before {
+                    update_selection(guard, &self.notifications, kind, &requested);
+                }
+            }
+            SelectionUpdate::ConfigOptions(options) => {
+                catalog_changed = self
+                    .apply_and_publish_advertisement(
+                        guard,
+                        &serde_json::json!({"configOptions": options}),
+                    )
+                    .await;
+            }
+        }
+        self.check_unattended_mode(entry, guard);
+        catalog_changed
     }
 
     async fn handle_exit(&self, entry: &SessionEntry, acp: &Arc<AcpClient>) {

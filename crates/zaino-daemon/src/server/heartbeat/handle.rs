@@ -33,6 +33,7 @@ impl Handle {
 
     pub(in crate::server) async fn create_self(
         &self,
+        sessions: &SessionManager,
         caller: &zaino_protocol::SessionDto,
         mut args: Value,
     ) -> Reply {
@@ -49,7 +50,11 @@ impl Handle {
         let config: HeartbeatCreate = parse_required_params(Some(args))?;
         let target = matches!(config.trigger, TimeTrigger::OnUsageLimitReset)
             .then(|| caller.harness.clone());
-        self.send(Operation::CreateSelf(config, target)).await
+        let root = sessions
+            .session_root(&caller.id)
+            .await
+            .ok_or_else(|| Error::invalid_params("unknown Session tree"))?;
+        self.send(Operation::CreateSelf(config, target, root)).await
     }
 
     pub(in crate::server) async fn request_schedule(

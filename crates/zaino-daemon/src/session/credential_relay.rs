@@ -13,7 +13,7 @@
 //! Only Unix plans links today (Linux file login). Windows and macOS share the OS
 //! keyring and get no links.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -382,6 +382,13 @@ mod imp {
         Ok(())
     }
 
+    pub(super) type DirectoryIdentity = (u64, u64);
+
+    pub(super) fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_dir().then_some((meta.dev(), meta.ino()))
+    }
+
     /// Identity of the shared login, or `None` if it is missing or not a regular file.
     pub(super) fn shared_identity(source: &Path) -> std::io::Result<Option<FileIdentity>> {
         match std::fs::symlink_metadata(source) {
@@ -404,6 +411,13 @@ mod imp {
     use std::path::Path;
 
     use super::{RelayedLink, Repair};
+
+    pub(super) type DirectoryIdentity = ();
+
+    pub(super) fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_dir().then_some(())
+    }
 
     pub(super) fn ensure_real_dirs(_: &Path, _: &Path, _: bool) -> std::io::Result<()> {
         Err(std::io::Error::other(
@@ -471,6 +485,7 @@ async fn run(
     let mut relayed = Relayed {
         links,
         watch: None,
+        watched: HashMap::new(),
         watching: false,
     };
     // The first pass also covers changes made before the watch existed.
@@ -505,6 +520,7 @@ async fn settle(changed: &mut mpsc::Receiver<()>) {
 struct Relayed {
     links: Vec<RelayedLink>,
     watch: Option<RecommendedWatcher>,
+    watched: HashMap<PathBuf, imp::DirectoryIdentity>,
     /// Whether every directory that can change what a pass does is watched.
     watching: bool,
 }
@@ -515,9 +531,10 @@ impl Relayed {
         match tokio::task::spawn_blocking(move || {
             if let Some(changed) = create {
                 self.watch = create_watch(&self.links, changed);
+                self.watched.clear();
             }
             self.watching = if let Some(watch) = &mut self.watch {
-                watch_and_repair(watch, &mut self.links)
+                watch_and_repair(watch, &mut self.watched, &mut self.links)
             } else {
                 self.links.iter_mut().for_each(RelayedLink::repair_logged);
                 false
@@ -532,6 +549,7 @@ impl Relayed {
                 Self {
                     links: Vec::new(),
                     watch: None,
+                    watched: HashMap::new(),
                     watching: false,
                 }
             }
@@ -588,43 +606,99 @@ fn create_watch(links: &[RelayedLink], changed: mpsc::Sender<()>) -> Option<Reco
     .ok()
 }
 
+fn ensure_watched(
+    watch: &mut RecommendedWatcher,
+    watched: &mut HashMap<PathBuf, imp::DirectoryIdentity>,
+    directory: &Path,
+) -> bool {
+    let Some(identity) = imp::directory_identity(directory) else {
+        return false;
+    };
+    if watched.get(directory) == Some(&identity) {
+        return true;
+    }
+    if watched.remove(directory).is_some() {
+        watch.unwatch(directory).ok();
+    }
+    if watch.watch(directory, RecursiveMode::NonRecursive).is_ok() {
+        watched.insert(directory.to_path_buf(), identity);
+        true
+    } else {
+        false
+    }
+}
+
 /// Watches, then repairs, and returns whether the watches cover the next change.
 ///
 /// The directory of a shared login stays watched only while a link awaits a
 /// sign-in: the Harness writes other files there, and each one wakes the Daemon.
-fn watch_and_repair(watch: &mut RecommendedWatcher, links: &mut [RelayedLink]) -> bool {
-    let mut add = |directory: &Path| watch.watch(directory, RecursiveMode::NonRecursive).is_ok();
-    // Watched before the repair, so that a sign-in during the pass is not lost.
-    let unwatched: HashSet<PathBuf> = links
-        .iter()
-        .filter_map(RelayedLink::shared_directory)
-        .filter(|directory| !add(directory))
-        .map(Path::to_owned)
-        .collect();
+fn watch_and_repair(
+    watch: &mut RecommendedWatcher,
+    watched: &mut HashMap<PathBuf, imp::DirectoryIdentity>,
+    links: &mut [RelayedLink],
+) -> bool {
     let mut watching = true;
-    // Watching again covers a directory that was replaced since the last pass.
-    for directory in links.iter().flat_map(link_directories) {
-        // A symlinked or missing directory is covered by the watch on its parent.
-        if std::fs::symlink_metadata(directory).is_ok_and(|meta| meta.is_dir()) {
-            watching &= add(directory);
+    let mut unwatched_shared = HashSet::new();
+    for link in links.iter().filter(|link| link.awaits_sign_in()) {
+        if let Some(directory) = link.shared_directory()
+            && !ensure_watched(watch, watched, directory)
+        {
+            unwatched_shared.insert(directory.to_path_buf());
         }
     }
-    links.iter_mut().for_each(RelayedLink::repair_logged);
-    let awaited: HashSet<&Path> = links
+    // Re-watch only when a directory's identity changes: churning unchanged watches
+    // restarts macOS FSEventStream with SinceNow and drops concurrent events.
+    let link_dirs: HashSet<PathBuf> = links
         .iter()
-        .filter(|link| link.awaits_sign_in())
-        .filter_map(RelayedLink::shared_directory)
+        .flat_map(link_directories)
+        .map(Path::to_path_buf)
         .collect();
-    for directory in links.iter().filter_map(RelayedLink::shared_directory) {
-        if !awaited.contains(directory) {
-            // Fails if it was never watched or is already gone; both are fine.
+    for directory in links.iter().flat_map(link_directories) {
+        if imp::directory_identity(directory).is_some() {
+            watching &= ensure_watched(watch, watched, directory);
+        } else if watched.remove(directory).is_some() {
             watch.unwatch(directory).ok();
         }
     }
+    links.iter_mut().for_each(RelayedLink::repair_logged);
+
+    let awaited: HashSet<PathBuf> = links
+        .iter()
+        .filter(|link| link.awaits_sign_in())
+        .filter_map(RelayedLink::shared_directory)
+        .map(Path::to_path_buf)
+        .collect();
+    let mut watch_set_changed = false;
+    for directory in &awaited {
+        if !watched.contains_key(directory) {
+            if ensure_watched(watch, watched, directory) {
+                watch_set_changed = true;
+            } else {
+                unwatched_shared.insert(directory.clone());
+            }
+        }
+    }
+    for directory in links.iter().filter_map(RelayedLink::shared_directory) {
+        if !awaited.contains(directory)
+            && !link_dirs.contains(directory)
+            && watched.remove(directory).is_some()
+        {
+            watch.unwatch(directory).ok();
+            watch_set_changed = true;
+        }
+    }
+    if watch_set_changed {
+        links.iter_mut().for_each(RelayedLink::repair_logged);
+    }
+
     watching
-        && awaited
+        && links
             .iter()
-            .all(|directory| !unwatched.contains(*directory))
+            .filter(|link| link.awaits_sign_in())
+            .filter_map(RelayedLink::shared_directory)
+            .all(|directory| {
+                !unwatched_shared.contains(directory) && watched.contains_key(directory)
+            })
 }
 
 /// Aligns the links of an idle Session directory, for example after a Daemon crash.

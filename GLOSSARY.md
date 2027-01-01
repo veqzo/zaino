@@ -119,6 +119,10 @@ _Avoid_: check-in, ping, cron
 A recurring, one-shot, or **Usage limit**-reset trigger on a **Daemon** that starts a new **Session** in its own **Workspace** using a **Role** and the active **Lineup**.
 _Avoid_: automation, cron job, scheduled task
 
+**PR Watch**:
+A trigger on a **Daemon** that wakes an existing **Session** with new reviews and check changes of one pull request.
+_Avoid_: PR monitor, PR subscription
+
 **Peer**:
 A remote **Daemon** paired with another **Daemon** over the **Relay** or an SSH **Bridge** to run cross-Daemon **Sessions** and share opt-in **Session telemetry**.
 _Avoid_: remote host, node, worker daemon

@@ -45,7 +45,7 @@ impl Notices {
 }
 
 impl ZainoShell {
-    pub(super) fn ensure_notice_activation(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn ensure_notice_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.notices.activation.is_some() {
             return;
         }
@@ -296,8 +296,10 @@ async fn show_trigger_notice(
         }
     };
     let target = notice.target;
-    let wait = handle.wait_for_action_async(move |action| {
-        if action == "default" {
+    let wait = handle.wait_for_action_async(move |action: &notify_rust::NotificationResponse| {
+        if matches!(action, notify_rust::NotificationResponse::Default)
+            || matches!(action, notify_rust::NotificationResponse::Action(id) if id == "default")
+        {
             drop(click_tx.try_send(target));
         }
     });

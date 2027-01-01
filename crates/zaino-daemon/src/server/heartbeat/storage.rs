@@ -153,3 +153,19 @@ impl Registry {
         Ok(())
     }
 }
+
+impl<C: super::Clock> super::Engine<C> {
+    pub(super) async fn persist_on_shutdown(
+        &mut self,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<super::UsageEvent>,
+        mut dirty: bool,
+    ) {
+        events.close();
+        while let Ok(event) = events.try_recv() {
+            dirty |= self.registry.observe(event, self.clock.now());
+        }
+        if dirty && let Err(error) = self.registry.save(self.path.clone()).await {
+            tracing::error!(%error,"cannot persist Heartbeat results on shutdown");
+        }
+    }
+}

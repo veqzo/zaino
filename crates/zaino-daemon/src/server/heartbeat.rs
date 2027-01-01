@@ -738,20 +738,6 @@ impl<C: Clock> Engine<C> {
         tasks.shutdown().await;
         self.persist_on_shutdown(usage_events, dirty).await;
     }
-
-    async fn persist_on_shutdown(
-        &mut self,
-        mut events: mpsc::UnboundedReceiver<UsageEvent>,
-        mut dirty: bool,
-    ) {
-        events.close();
-        while let Ok(event) = events.try_recv() {
-            dirty |= self.registry.observe(event, self.clock.now());
-        }
-        if dirty && let Err(error) = self.registry.save(self.path.clone()).await {
-            tracing::error!(%error,"cannot persist Heartbeat results on shutdown");
-        }
-    }
 }
 
 pub(super) async fn start(

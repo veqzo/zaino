@@ -429,6 +429,20 @@ impl Workspaces {
         &self.snapshot.model_catalogs
     }
 
+    pub(crate) fn session_modes(
+        &self,
+    ) -> std::collections::BTreeMap<String, Vec<zaino_protocol::SessionSelectionOption>> {
+        self.snapshot
+            .sessions
+            .values()
+            .filter_map(|session| {
+                let mode = session.mode.as_ref()?;
+                (!session.archived && !mode.available.is_empty())
+                    .then(|| (session.id.clone(), mode.available.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
         self.session_record(id).filter(|session| !session.archived)
     }

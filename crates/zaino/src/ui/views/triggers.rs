@@ -12,13 +12,12 @@ use gpui::{
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use zaino_protocol::DenialReason;
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, TriggerAction, TriggerKind};
 use crate::model::triggers::{
     CreateTriggerForm, CreateTriggerRequest, PendingDelete, TriggerKey, TriggerRuleMode,
-    TriggersViewModel, denial_reason_text,
+    TriggersViewModel,
 };
 use crate::theme::{colors, layout, unit};
 use crate::ui::components::{Button, button, surface};
@@ -32,6 +31,7 @@ pub(crate) enum TriggersEvent {
 
 /// Focus handles for the inline create trigger form.
 pub(crate) struct TriggersFocus {
+    pub(crate) mode: FocusHandle,
     pub(crate) target_id: FocusHandle,
     pub(crate) role: FocusHandle,
     pub(crate) repo: FocusHandle,
@@ -44,6 +44,7 @@ pub(crate) struct TriggersFocus {
 impl TriggersFocus {
     fn new(cx: &mut Context<TriggersPage>) -> Self {
         Self {
+            mode: cx.focus_handle().tab_stop(true),
             target_id: cx.focus_handle().tab_stop(true),
             role: cx.focus_handle().tab_stop(true),
             repo: cx.focus_handle().tab_stop(true),
@@ -204,10 +205,7 @@ impl TriggersPage {
                     page.model.create_form = None;
                     page.model.action_error = None;
                     cx.emit(TriggersEvent::Toast {
-                        text: format!(
-                            "{} created. Built-in Harnesses currently refuse unattended runs.",
-                            kind.label()
-                        ),
+                        text: format!("{} created.", kind.label()),
                         is_error: false,
                     });
                     page.reload(cx);
@@ -425,7 +423,6 @@ fn render_triggers_page(
         window,
         cx,
     );
-    let refusal_banner = render_refusal_banner();
 
     let mut column = div()
         .debug_selector(|| "triggers-column".into())
@@ -434,18 +431,23 @@ fn render_triggers_page(
         .flex()
         .flex_col()
         .gap(unit(12.0))
-        .child(header)
-        .child(refusal_banner);
+        .child(header);
 
     if let Some(form) = &model.create_form {
         column = column.child(create_form::render_create_form(
             form,
+            model
+                .session_modes
+                .get(form.target_id.trim())
+                .map_or(&[], Vec::as_slice),
             focus,
             fonts,
             model.confirm_delete.is_none(),
             window,
             cx,
         ));
+    } else {
+        column = column.child(render_permission_banner());
     }
 
     if let Some(error) = &model.load_error {
@@ -594,7 +596,7 @@ fn render_header(
         )
 }
 
-fn render_refusal_banner() -> Div {
+fn render_permission_banner() -> Div {
     div()
         .debug_selector(|| "triggers-unattended-notice".into())
         .px(unit(14.0))
@@ -611,15 +613,12 @@ fn render_refusal_banner() -> Div {
                 .text_size(unit(12.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(colors::DANGER.to_hsla())
-                .child("Unattended runs are refused on built-in Harnesses today"),
+                .child("The Daemon denies permission requests during unattended runs."),
         )
         .child(
             div()
                 .text_size(unit(12.0))
                 .text_color(colors::TEXT_2.to_hsla())
-                .child(format!(
-                    "The Daemon refuses unattended runs with \"{}\". Created triggers stay visible here and record refused attempts in history.",
-                    denial_reason_text(DenialReason::UnsafeHarness)
-                )),
+                .child("Repository rules and hooks still apply. A mode that skips prompts runs every command."),
         )
 }

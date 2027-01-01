@@ -6,7 +6,10 @@ use super::ZainoShell;
 
 impl ZainoShell {
     pub(super) fn reload_triggers(&mut self, cx: &mut gpui::Context<Self>) {
-        self.triggers.update(cx, TriggersPage::reload);
+        self.triggers.update(cx, |page, cx| {
+            page.model.session_modes = self.workspace_shell.model.session_modes();
+            page.reload(cx);
+        });
     }
 
     pub(super) fn reload_triggers_if_shown(&mut self, cx: &mut gpui::Context<Self>) {
@@ -53,6 +56,7 @@ mod tests {
         mock.set_heartbeats(vec![Heartbeat {
             id: "1".into(),
             config: HeartbeatCreate {
+                mode: None,
                 session_id: "sess-1".into(),
                 prompt: "Check CI".into(),
                 trigger: TimeTrigger::Cron("*/15 * * * *".into()),
@@ -66,6 +70,7 @@ mod tests {
         mock.set_schedules(vec![Schedule {
             id: "2".into(),
             config: ScheduleCreate {
+                mode: None,
                 workspace_id: "ws-1".into(),
                 role: "reviewer".into(),
                 prompt: "Nightly audit".into(),
@@ -80,6 +85,7 @@ mod tests {
         mock.set_pr_watches(vec![PrWatch {
             id: "3".into(),
             config: PrWatchCreate {
+                mode: None,
                 session_id: "sess-2".into(),
                 repo: "veqzo/zaino".into(),
                 number: 519,
@@ -97,7 +103,7 @@ mod tests {
                 scheduled_at: 1_799_999_100,
                 outcome: RunOutcome::Refused,
                 schedule: None,
-                reason: Some(DenialReason::UnsafeHarness),
+                reason: Some(DenialReason::ModeUnavailable),
                 cancelled_reason: None,
             }],
         );
@@ -158,7 +164,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn lists_all_three_kinds_shows_history_and_refusal_notice(app: &mut TestAppContext) {
+    async fn lists_all_three_kinds_shows_history_and_permission_notice(app: &mut TestAppContext) {
         let mock = Arc::new(MockDaemonClient::new());
         sample_triggers(&mock);
         let (window, rt) = open_triggers_shell(app, mock).await;
@@ -187,7 +193,7 @@ mod tests {
             m.histories
                 .get(&TriggerKey::new(TriggerKind::Heartbeat, "1"))
                 .is_some_and(|runs| {
-                    runs.len() == 1 && runs[0].reason == Some(DenialReason::UnsafeHarness)
+                    runs.len() == 1 && runs[0].reason == Some(DenialReason::ModeUnavailable)
                 })
         });
         let mut view = VisualTestContext::from_window(window.into(), app);
@@ -372,6 +378,7 @@ mod tests {
         mock.set_heartbeats(vec![Heartbeat {
             id: "9".into(),
             config: HeartbeatCreate {
+                mode: None,
                 session_id: "sess-9".into(),
                 prompt: "Ping".into(),
                 trigger: TimeTrigger::OnUsageLimitReset,
@@ -404,9 +411,45 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn create_offers_the_target_session_modes(app: &mut TestAppContext) {
+        let (window, rt) = open_triggers_shell(app, Arc::new(MockDaemonClient::new())).await;
+        wait_for(app, window, &rt, |model| !model.loading);
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.model.session_modes.insert(
+                        "sess-1".into(),
+                        vec![zaino_protocol::SessionSelectionOption {
+                            id: "plan".into(),
+                            name: "Plan".into(),
+                            description: None,
+                        }],
+                    );
+                    page.open_create(TriggerKind::PrWatch, window, cx);
+                    if let Some(form) = &mut page.model.create_form {
+                        form.target_id = "sess-1".into();
+                    }
+                });
+            })
+            .expect("open form");
+        app.run_until_parked_with_frame();
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("trigger-input-mode").is_some());
+        let option = view.debug_bounds("trigger-mode-0").expect("mode choice");
+        view.simulate_click(option.center(), gpui::Modifiers::default());
+        drop(view);
+        wait_for(app, window, &rt, |model| {
+            model
+                .create_form
+                .as_ref()
+                .is_some_and(|form| form.mode == "plan")
+        });
+    }
+
+    #[gpui::test]
     async fn create_surfaces_daemon_refusal_error(app: &mut TestAppContext) {
         let mock = Arc::new(MockDaemonClient::new());
-        mock.set_trigger_create_error(Some("Harness cannot guarantee unattended approvals".into()));
+        mock.set_trigger_create_error(Some("Invalid mode ID".into()));
         let (window, rt) = open_triggers_shell(app, mock).await;
         app.update(|cx| {
             window.update(cx, |shell, window, cx| {
@@ -424,9 +467,9 @@ mod tests {
         wait_for(app, window, &rt, |m| {
             m.create_form.as_ref().is_some_and(|f| {
                 !f.submitting
-                    && f.error.as_deref().is_some_and(|e| {
-                        e.contains("Harness cannot guarantee unattended approvals")
-                    })
+                    && f.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("Invalid mode ID"))
             })
         });
     }

@@ -46,6 +46,7 @@ fn bound_field(
 /// Renders the inline create trigger card.
 pub(super) fn render_create_form(
     form: &CreateTriggerForm,
+    modes: &[zaino_protocol::SessionSelectionOption],
     focus: &TriggersFocus,
     fonts: &FontFamilies,
     submit_primary: bool,
@@ -108,6 +109,7 @@ pub(super) fn render_create_form(
             |form, text| text.clone_into(&mut form.target_id),
         ));
 
+    card = card.child(mode_fields(form, modes, focus, window, cx));
     card = match form.kind {
         TriggerKind::Heartbeat => card
             .child(prompt_field(form, focus, cx))
@@ -173,6 +175,52 @@ pub(super) fn render_create_form(
         window,
         cx,
     ))
+}
+
+fn mode_fields(
+    form: &CreateTriggerForm,
+    modes: &[zaino_protocol::SessionSelectionOption],
+    focus: &TriggersFocus,
+    window: &mut Window,
+    cx: &mut Context<TriggersPage>,
+) -> Div {
+    let mut fields = div().flex().flex_col().gap(unit(6.0)).child(bound_field(
+        "Harness mode ID (optional)",
+        "trigger-input-mode",
+        &form.mode,
+        "Ask first, or keep the Session mode if the Harness has no asking mode",
+        &focus.mode,
+        cx,
+        |form, text| text.clone_into(&mut form.mode),
+    ));
+    if form.kind != TriggerKind::Schedule && !modes.is_empty() {
+        let options = modes.iter().enumerate().map(|(index, option)| {
+            let id = option.id.clone();
+            selected_pill(
+                format!("trigger-mode-{index}").into(),
+                form.mode == id,
+                !form.submitting,
+                window,
+                cx,
+            )
+            .debug_selector(move || format!("trigger-mode-{index}"))
+            .on_click(cx.listener(move |page, _, _, cx| {
+                if let Some(form) = &mut page.model.create_form {
+                    form.mode.clone_from(&id);
+                    cx.notify();
+                }
+            }))
+            .child(option.name.clone())
+        });
+        fields = fields.child(div().flex().flex_wrap().gap(unit(6.0)).children(options));
+    }
+    fields = fields.child(super::render_permission_banner());
+    if form.kind == TriggerKind::PrWatch {
+        fields = fields.child(error_line(
+            "The PR Watch prompt contains text from other people.".into(),
+        ));
+    }
+    fields
 }
 
 fn render_form_actions(

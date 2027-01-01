@@ -638,6 +638,7 @@ async fn cancelled_result_wake_start_retries_in_user_mode() -> anyhow::Result<()
         WATCHDOG,
         wait_for_event(&mut observer, |e| {
             e["session_id"] == parent["id"]
+                && e["event"]["kind"] == "agent_message_chunk"
                 && e["event"]["text"]
                     .as_str()
                     .is_some_and(|text| text.contains("echo:first mode=default"))

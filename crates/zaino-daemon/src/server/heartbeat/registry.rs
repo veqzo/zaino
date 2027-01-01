@@ -44,8 +44,12 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
             ids.insert(entry.item.id.clone()) && entry.item.id.parse::<u64>()? <= registry.last_id
         );
         anyhow::ensure!(matches!(entry.item.config, Target::Watch { .. }) == entry.watch.is_some());
-        if let Some(state) = &entry.watch {
+        let active = entry.active();
+        if let Some(state) = &mut entry.watch {
             anyhow::ensure!(state.pending.len() <= super::MAX_PROMPT);
+            if active && !state.pending.is_empty() {
+                state.ready = true;
+            }
         }
         if let Some(rule) = entry.item.config.trigger() {
             next_time(rule, entry.item.config.timezone(), now)
@@ -289,6 +293,11 @@ impl Registry {
             .last_id
             .checked_add(1)
             .ok_or_else(|| Error::internal_error("trigger IDs exhausted"))?;
+        let initial_title = match &config {
+            Target::Watch { initial_title, .. } => initial_title.clone(),
+            _ => None,
+        };
+        let pr_state = watch.is_some().then_some(zaino_protocol::PrState::Open);
         let item = Heartbeat {
             id: self.last_id.to_string(),
             config,
@@ -297,6 +306,9 @@ impl Registry {
             pause_reason: None,
             usage_wait: None,
             created_by,
+            title: initial_title,
+            pr_state,
+            last_error: None,
         };
         let result = encode(&item)?;
         self.entries.push(Entry {
@@ -399,6 +411,9 @@ impl Registry {
             }
             entry.watch = Some(pr_watch::State::default());
             entry.item.next_run = Some(now);
+            entry.item.title = None;
+            entry.item.pr_state = Some(zaino_protocol::PrState::Open);
+            entry.item.last_error = None;
         }
         if config.max_runs() == entry.item.runs && entry.item.pause_reason.is_none() {
             entry.item.pause_reason = Some("run cap reached".into());
@@ -481,6 +496,7 @@ impl Registry {
             Method::PrWatchResume | Method::ScheduleResume | Method::HeartbeatResume => {
                 if entry.item.runs >= entry.item.config.max_runs()
                     || (entry.item.next_run.is_none() && entry.reset_target.is_none())
+                    || entry.watch.as_ref().is_some_and(|w| w.ended.is_some())
                 {
                     return Err(Error::invalid_params("trigger exhausted"));
                 }

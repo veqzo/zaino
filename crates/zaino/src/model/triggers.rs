@@ -151,6 +151,7 @@ impl CreateTriggerForm {
                     prompt: prompt.to_owned(),
                     trigger,
                     auto_archive: self.auto_archive,
+                    max_runs: None,
                 }))
             }
             TriggerKind::PrWatch => {
@@ -408,6 +409,7 @@ mod tests {
                 prompt: "Nightly triage".into(),
                 trigger: TimeTrigger::OnUsageLimitReset,
                 auto_archive: true,
+                max_runs: None,
             }))
         );
 

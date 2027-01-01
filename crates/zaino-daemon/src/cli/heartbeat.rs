@@ -133,6 +133,9 @@ pub(super) enum ScheduleCommand {
         /// Leave the Session and worktree available after completion.
         #[arg(long)]
         keep_workspace: bool,
+        /// Maximum number of runs before the Schedule completes.
+        #[arg(long)]
+        max_runs: Option<u32>,
     },
     List,
     Pause {
@@ -158,6 +161,7 @@ impl ScheduleCommand {
                 wake,
                 role,
                 keep_workspace,
+                max_runs,
             } => {
                 let (trigger, prompt) = wake.resolve()?;
                 (
@@ -170,6 +174,7 @@ impl ScheduleCommand {
                         trigger,
                         role,
                         auto_archive: !keep_workspace,
+                        max_runs,
                     })?,
                 )
             }

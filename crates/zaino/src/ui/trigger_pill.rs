@@ -58,7 +58,7 @@ pub(crate) fn session_trigger_rows(
         if hb.config.session_id != session_id {
             continue;
         }
-        let st = heartbeat_state(hb, None, now_secs, &model.client_timezone);
+        let st = heartbeat_state(hb, hb.last_run.as_ref(), now_secs, &model.client_timezone);
         if st.bucket == TriggerSortBucket::Complete {
             continue;
         }
@@ -87,7 +87,12 @@ pub(crate) fn session_trigger_rows(
         if watch.config.session_id != session_id {
             continue;
         }
-        let st = pr_watch_state(watch, None, now_secs, &model.client_timezone);
+        let st = pr_watch_state(
+            watch,
+            watch.last_run.as_ref(),
+            now_secs,
+            &model.client_timezone,
+        );
         if st.bucket == TriggerSortBucket::Complete {
             continue;
         }
@@ -263,7 +268,7 @@ pub(crate) fn summarize_session_triggers(
         if hb.config.session_id != session_id {
             continue;
         }
-        let st = heartbeat_state(hb, None, now_secs, &model.client_timezone);
+        let st = heartbeat_state(hb, hb.last_run.as_ref(), now_secs, &model.client_timezone);
         if st.bucket == TriggerSortBucket::Complete {
             continue;
         }
@@ -277,7 +282,12 @@ pub(crate) fn summarize_session_triggers(
         if watch.config.session_id != session_id {
             continue;
         }
-        let st = pr_watch_state(watch, None, now_secs, &model.client_timezone);
+        let st = pr_watch_state(
+            watch,
+            watch.last_run.as_ref(),
+            now_secs,
+            &model.client_timezone,
+        );
         if st.bucket == TriggerSortBucket::Complete {
             continue;
         }
@@ -380,6 +390,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         });
         model.snapshot.pr_watches.push(PrWatch {
             id: "2".into(),
@@ -398,6 +409,7 @@ mod tests {
             title: None,
             pr_state: Some(PrState::Open),
             last_error: None,
+            last_run: None,
         });
         model.snapshot.pr_watches.push(PrWatch {
             id: "3".into(),
@@ -416,6 +428,7 @@ mod tests {
             title: None,
             pr_state: Some(PrState::Merged),
             last_error: None,
+            last_run: None,
         });
 
         let summary = summarize_session_triggers(&model, "s1", 1_800_021_000).expect("pill");

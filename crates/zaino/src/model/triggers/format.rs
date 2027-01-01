@@ -760,6 +760,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         }
     }
 
@@ -947,6 +948,7 @@ mod tests {
                 message: "gh auth status failed".into(),
                 at: Some(now),
             }),
+            last_run: None,
         };
         let st = pr_watch_state(&watch, None, now, "UTC");
         assert_eq!(st.dot, TriggerDot::Danger);
@@ -1020,6 +1022,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         };
         assert_eq!(schedule_state(&sched, None, now, "UTC").text, "Done");
     }

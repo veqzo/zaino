@@ -170,6 +170,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         }]);
         mock.set_schedules(vec![Schedule {
             id: "2".into(),
@@ -191,6 +192,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         }]);
         mock.set_pr_watches(vec![PrWatch {
             id: "3".into(),
@@ -209,6 +211,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         }]);
         mock.set_trigger_history(
             TriggerKind::Heartbeat,
@@ -518,6 +521,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         }]);
         app.update(|cx| {
             window.update(cx, |shell, _, cx| {
@@ -789,6 +793,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         }]);
         mock.set_schedule_requests(vec![zaino_protocol::ScheduleRequest {
             id: "req-n1".into(),
@@ -1051,6 +1056,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         }]);
         let (window, rt) = open_triggers_shell(app, mock).await;
         wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
@@ -1210,6 +1216,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         }]);
         let mut init = runtime.block_on(client.initialize())?;
         init.capabilities.usage = true;
@@ -1543,5 +1550,33 @@ mod tests {
                 )]),
             }],
         }
+    }
+
+    #[gpui::test]
+    async fn a_closed_row_shows_how_its_latest_run_went(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let mut heartbeat = mock.heartbeat_list().await.expect("list").remove(0);
+        heartbeat.last_run = Some(HeartbeatRun {
+            scheduled_at: 1_799_999_100,
+            outcome: RunOutcome::Pending,
+            schedule: None,
+            reason: None,
+            cancelled_reason: None,
+            failure_reason: None,
+        });
+        mock.set_heartbeats(vec![heartbeat]);
+        let (window, rt) = open_triggers_shell(app, mock).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
+        window
+            .update(app, |shell, _, cx| {
+                let model = &shell.triggers.read(cx).model;
+                let key = TriggerKey::new(TriggerKind::Heartbeat, "1");
+                assert_eq!(
+                    model.latest_run(&key).map(|run| run.outcome),
+                    Some(RunOutcome::Pending)
+                );
+            })
+            .expect("read row state");
     }
 }

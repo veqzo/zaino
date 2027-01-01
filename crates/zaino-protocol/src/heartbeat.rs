@@ -126,6 +126,9 @@ pub struct Heartbeat<T = HeartbeatCreate> {
     /// Most recent sanitized `gh` error for PR Watches, cleared on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<PrWatchError>,
+    /// Newest history entry, set for list responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<HeartbeatRun>,
 }
 
 /// Notification broadcast when a Heartbeat, Schedule, or PR Watch is created.

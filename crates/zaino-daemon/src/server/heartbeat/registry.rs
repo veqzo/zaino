@@ -264,6 +264,15 @@ fn encode(value: impl Serialize) -> Reply {
     serde_json::to_value(value).map_err(|_| Error::internal_error("cannot encode Heartbeat"))
 }
 
+/// A list must stay within one frame, so long failure texts wait for the history.
+fn bounded(mut run: zaino_protocol::HeartbeatRun) -> zaino_protocol::HeartbeatRun {
+    const MAX_REASON_BYTES: usize = 1024;
+    if let Some(reason) = &mut run.failure_reason {
+        reason.truncate(reason.floor_char_boundary(MAX_REASON_BYTES));
+    }
+    run
+}
+
 impl Registry {
     /// The active Schedule cap, when no further Schedule fits under it.
     pub(super) fn reached_schedule_cap(
@@ -350,6 +359,7 @@ impl Registry {
             title: initial_title,
             pr_state,
             last_error: None,
+            last_run: None,
         };
         let result = encode(&item)?;
         self.entries.push(Entry {
@@ -502,6 +512,7 @@ impl Registry {
                     .filter(|e| e.item.config.schedule() == schedule && e.watch.is_some() == watch)
                     .map(|entry| Heartbeat {
                         usage_wait: self.usage_wait(entry),
+                        last_run: entry.history.last().cloned().map(bounded),
                         ..entry.item.clone()
                     })
                     .collect::<Vec<_>>(),

@@ -457,4 +457,28 @@ mod tests {
         assert_eq!(listed(&registry)?[0]["cap_reached"], 10);
         Ok(())
     }
+
+    #[test]
+    fn a_listed_trigger_carries_its_latest_run() -> anyhow::Result<()> {
+        let mut registry = Registry::default();
+        let config = schedule(json!({}))?;
+        registry
+            .create(Target::Schedule(config), None, None, 0, &HashSet::new())
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        registry.entries[0].history = serde_json::from_value(json!([
+            {"scheduled_at": 1, "outcome": "submitted"},
+            {"scheduled_at": 2, "outcome": "failed", "failure_reason": "x".repeat(5000)},
+        ]))?;
+        let listed = registry
+            .apply(Method::ScheduleList, None, 0, &HashSet::new())
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        assert_eq!(listed[0]["last_run"]["scheduled_at"], 2);
+        assert_eq!(
+            listed[0]["last_run"]["failure_reason"]
+                .as_str()
+                .map(str::len),
+            Some(1024)
+        );
+        Ok(())
+    }
 }

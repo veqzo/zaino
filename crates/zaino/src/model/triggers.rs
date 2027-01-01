@@ -617,7 +617,12 @@ impl TriggersViewModel {
     }
 
     pub(crate) fn latest_run(&self, key: &TriggerKey) -> Option<&HeartbeatRun> {
-        self.histories.get(key)?.last()
+        let lists = &self.snapshot;
+        match key.kind {
+            TriggerKind::Heartbeat => find(&lists.heartbeats, &key.id)?.last_run.as_ref(),
+            TriggerKind::Schedule => find(&lists.schedules, &key.id)?.last_run.as_ref(),
+            TriggerKind::PrWatch => find(&lists.pr_watches, &key.id)?.last_run.as_ref(),
+        }
     }
 
     pub(crate) async fn fetch_all(
@@ -657,6 +662,10 @@ async fn active_assignments(client: &dyn DaemonClient) -> BTreeMap<String, Lineu
         .find(|lineup| Some(&lineup.id) == active.as_ref())
         .map(|lineup| lineup.roles)
         .unwrap_or_default()
+}
+
+fn find<'a, T>(items: &'a [Heartbeat<T>], id: &str) -> Option<&'a Heartbeat<T>> {
+    items.iter().find(|item| item.id == id)
 }
 
 #[cfg(test)]
@@ -764,6 +773,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         };
         let form = CreateTriggerForm::from_heartbeat(&hb, "Europe/Berlin");
         assert_eq!(form.editing_id.as_deref(), Some("hb-7"));

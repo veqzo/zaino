@@ -74,10 +74,7 @@ impl UsageManager {
             let login_digest = login_file_digest(reader, self.paths.home_dir());
             state.sync_login(login_digest);
             // Do not spawn while stopped by consecutive refusals.
-            if state
-                .refused
-                .is_some_and(|(_, count)| count >= state.refusal_limit)
-            {
+            if state.stopped_by_refusals() {
                 if wait_after_refusal(
                     &shutdown,
                     &mut demand,
@@ -200,17 +197,13 @@ impl UsageManager {
                     );
                 }
                 let revision = self.revision(harness).await;
-                self.publish_failure(harness, revision).await;
-                return Err(
-                    if state
-                        .refused
-                        .is_some_and(|(_, count)| count >= state.refusal_limit)
-                    {
-                        AppServerExit::RefusedStop
-                    } else {
-                        AppServerExit::Exited { had_success: false }
-                    },
-                );
+                let stopped = state.stopped_by_refusals();
+                self.publish_stale(harness, revision, stopped).await;
+                return Err(if stopped {
+                    AppServerExit::RefusedStop
+                } else {
+                    AppServerExit::Exited { had_success: false }
+                });
             }
             Ok(Fetch::RateLimited(_) | Fetch::Failed) | Err(_) => {
                 return Err(AppServerExit::Exited { had_success: false });
@@ -364,11 +357,9 @@ impl UsageManager {
         let outcome = classify_app_server_error(reader, error);
         state.on_usage_outcome(pass, login_digest, &outcome, Instant::now());
         let revision = self.revision(harness).await;
-        self.publish_failure(harness, revision).await;
-        if state
-            .refused
-            .is_some_and(|(_, count)| count >= state.refusal_limit)
-        {
+        let stopped = state.stopped_by_refusals();
+        self.publish_stale(harness, revision, stopped).await;
+        if stopped {
             return Err(AppServerExit::RefusedStop);
         }
         Ok(())

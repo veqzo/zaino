@@ -1957,6 +1957,15 @@ rl.on("line", (line) => {
 
 #[tokio::test]
 async fn persistent_app_server_login_file_change_ends_refusal_stop() -> anyhow::Result<()> {
+    refusal_recovery(true).await
+}
+
+#[tokio::test]
+async fn persistent_app_server_keyring_refresh_ends_refusal_stop() -> anyhow::Result<()> {
+    refusal_recovery(false).await
+}
+
+async fn refusal_recovery(file_login: bool) -> anyhow::Result<()> {
     #[expect(
         clippy::unnecessary_wraps,
         reason = "matches AppServerUsageReader::login_path signature"
@@ -1968,7 +1977,9 @@ async fn persistent_app_server_login_file_change_ends_refusal_stop() -> anyhow::
     let run_log = dir.path().join("login-runs.log");
     let home = tempfile::tempdir()?;
     let login_file = home.path().join("synthetic-login.json");
-    std::fs::write(&login_file, r#"{"synthetic":"v1"}"#)?;
+    if file_login {
+        std::fs::write(&login_file, r#"{"synthetic":"v1"}"#)?;
+    }
 
     let script = write_node_script(
         dir.path(),
@@ -2010,7 +2021,17 @@ rl.on("line", (line) => {
     reader.login_path = test_login_path;
 
     let manager = Arc::new(manager(home.path())?);
-    let harness = Harness::ALL[0];
+    let (kind, harness) = HarnessKind::ALL
+        .into_iter()
+        .find_map(|kind| {
+            let harness = Harness::from_id(kind.as_str())?;
+            matches!(
+                resolve_machine_usage_source(harness, home.path(), &zaino_config::SecretMap::new()),
+                Some(UsageSource::AppServer(_))
+            )
+            .then_some((kind, harness))
+        })
+        .context("app-server harness")?;
     let mut notifications = manager.notifications.subscribe();
     let cancel = CancellationToken::new();
     let _demand = manager.demand();
@@ -2050,27 +2071,43 @@ rl.on("line", (line) => {
         "unchanged login file must stay in refusal stop"
     );
 
-    // Replace login file (new inode + metadata) without daemon reading contents.
-    let digest_before = login_file_digest(&reader, home.path());
-    let replacement = home.path().join("synthetic-login-v2.json");
-    std::fs::write(&replacement, r#"{"synthetic":"v2-updated"}"#)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "unit test swaps synthetic login fixture"
-    )]
-    std::fs::rename(&replacement, &login_file)?;
-    let digest_after = login_file_digest(&reader, home.path());
-    assert_ne!(digest_before, digest_after, "login file digest must change");
-
-    // Next poll tick detects the metadata change, ends refusal stop, and reads successfully.
+    assert!(manager.get().await.harnesses[harness.as_str()].refresh_after_sign_in);
+    if file_login {
+        replace_login_fixture(&reader, home.path(), &login_file)?;
+    } else {
+        manager
+            .refresh(kind, &cancel)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert!(!login_file.exists());
+    }
     wait_published(&mut notifications).await?;
     let entry = &manager.get().await.harnesses[harness.as_str()];
     assert_eq!(entry.status, UsageStatus::Available);
+    assert!(!entry.refresh_after_sign_in);
     assert_eq!(entry.windows[0].used_percent, Some(42.0));
     assert_eq!(std::fs::read_to_string(&run_log)?.lines().count(), 2);
 
     cancel.cancel();
     await_real_time("login-change shutdown", task).await??;
+    Ok(())
+}
+
+fn replace_login_fixture(
+    reader: &AppServerUsageReader,
+    home: &Path,
+    login_file: &Path,
+) -> anyhow::Result<()> {
+    let digest_before = login_file_digest(reader, home);
+    let replacement = home.join("synthetic-login-v2.json");
+    std::fs::write(&replacement, r#"{"synthetic":"v2-updated"}"#)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test swaps synthetic login fixture"
+    )]
+    std::fs::rename(&replacement, login_file)?;
+    let digest_after = login_file_digest(reader, home);
+    assert_ne!(digest_before, digest_after, "login file digest must change");
     Ok(())
 }
 

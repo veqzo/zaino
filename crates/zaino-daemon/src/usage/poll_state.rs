@@ -66,12 +66,12 @@ pub(super) enum PollAction {
 /// Pure state machine for polling intervals, 429 backoff, and consecutive 401/403 refusal stops.
 pub(super) struct PollState {
     interval: Duration,
-    pub(super) refusal_limit: u32,
+    refusal_limit: u32,
     next_read: Option<Instant>,
     pub(super) rate_limited_until: Option<Instant>,
     pub(super) backoff: Backoff,
     pass_seq: u64,
-    pub(super) refused: Option<([u8; 32], u32)>,
+    refused: Option<([u8; 32], u32)>,
 }
 
 impl PollState {
@@ -87,6 +87,11 @@ impl PollState {
         }
     }
 
+    pub(super) fn stopped_by_refusals(&self) -> bool {
+        self.refused
+            .is_some_and(|(_, count)| count >= self.refusal_limit)
+    }
+
     pub(super) fn on_token(&mut self, token_digest: Option<[u8; 32]>, now: Instant) -> PollAction {
         let Some(token_digest) = token_digest else {
             self.rate_limited_until = None;
@@ -99,10 +104,7 @@ impl PollState {
         {
             self.refused = None;
         }
-        if self
-            .refused
-            .is_some_and(|(_, count)| count >= self.refusal_limit)
-        {
+        if self.stopped_by_refusals() {
             // Any refusal stop ends only after the login changes or the user requests a refresh.
             self.rate_limited_until = None;
             let wait = now + self.interval;

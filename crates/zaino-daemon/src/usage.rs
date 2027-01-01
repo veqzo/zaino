@@ -417,6 +417,7 @@ impl UsageManager {
         };
         record.snapshot.status = status;
         record.snapshot.stale = false;
+        record.snapshot.refresh_after_sign_in = false;
         if token_digest.is_none() || record.account_token_digest != token_digest {
             record.snapshot.account = None;
             record.account_token_digest = None;
@@ -428,6 +429,10 @@ impl UsageManager {
     }
 
     async fn publish_failure(&self, harness: Harness, revision: u64) {
+        self.publish_stale(harness, revision, false).await;
+    }
+
+    async fn publish_stale(&self, harness: Harness, revision: u64, refresh_after_sign_in: bool) {
         let mut snapshots = self.snapshots.write().await;
         let Some(record) = snapshots.get_mut(&harness) else {
             return;
@@ -444,6 +449,7 @@ impl UsageManager {
             record.snapshot.resets_at_epoch_seconds = None;
         }
         record.snapshot.stale = true;
+        record.snapshot.refresh_after_sign_in = refresh_after_sign_in;
         self.notify(harness);
     }
 

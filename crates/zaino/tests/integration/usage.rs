@@ -822,6 +822,37 @@ async fn limit_suggestion_offers_return_only_after_reset(app: &mut TestAppContex
 }
 
 #[gpui::test]
+async fn lineups_shows_refresh_after_sign_in_on_refusal(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let mut usage = fixture(HarnessKind::Codex, 30.0, 40.0, RESET - 100);
+    let entry = usage.harnesses.get_mut("codex").expect("codex");
+    entry.manual_refresh = true;
+    entry.stale = true;
+    entry.refresh_after_sign_in = true;
+    client.set_usage(usage.clone());
+    let mut view = start(app, &rt, &client).await;
+    open_lineups(&mut view, &rt);
+    let selector = "usage-refresh-after-sign-in-codex";
+    wait_for(&mut view, &rt, "missing sign-in guidance", |view| {
+        view.drawn_bounds(selector).is_some()
+    });
+    usage
+        .harnesses
+        .get_mut("codex")
+        .expect("codex")
+        .refresh_after_sign_in = false;
+    client.set_usage(usage);
+    client.emit_notification(zaino::daemon_client::DaemonNotification::UsageChanged);
+    wait_for(
+        &mut view,
+        &rt,
+        "ordinary stale data should not ask for sign-in",
+        |view| view.drawn_bounds(selector).is_none(),
+    );
+}
+
+#[gpui::test]
 async fn lineups_usage_table_shows_account_under_harness_name(app: &mut TestAppContext) {
     let rt = runtime();
     let client = Arc::new(MockDaemonClient::new());

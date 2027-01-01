@@ -421,13 +421,30 @@ impl UsageTable {
                     )
                 },
             )
-            .when(entry.is_some_and(|snapshot| snapshot.stale), |label| {
-                label.child(
-                    div()
-                        .text_size(unit(11.0))
-                        .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child("Stale"),
-                )
-            })
+            .when(
+                entry.is_some_and(|snapshot| snapshot.refresh_after_sign_in),
+                |label| {
+                    label.child(
+                        div()
+                            .text_size(unit(11.0))
+                            .text_color(colors::WARNING.to_hsla())
+                            .debug_selector(move || {
+                                format!("usage-refresh-after-sign-in-{}", harness.as_str())
+                            })
+                            .child("Sign in, then refresh Usage."),
+                    )
+                },
+            )
+            .when(
+                entry.is_some_and(|snapshot| snapshot.stale && !snapshot.refresh_after_sign_in),
+                |label| {
+                    label.child(
+                        div()
+                            .text_size(unit(11.0))
+                            .text_color(colors::TEXT_MUTED.to_hsla())
+                            .child("Stale"),
+                    )
+                },
+            )
     }
 }

@@ -3434,6 +3434,35 @@ async fn archive_requires_confirmation_for_git_warnings() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn archive_checks_flagged_files_without_changing_the_index() -> anyhow::Result<()> {
+    for flag in ["--skip-worktree", "--assume-unchanged"] {
+        let mut managed = Managed::create().await?;
+        git(&managed.checkout, &["update-index", flag, "tracked"])?;
+        let gitdir = std::fs::read_to_string(managed.checkout.join(".git"))?;
+        let admin = Path::new(gitdir.trim().strip_prefix("gitdir: ").context("gitdir")?);
+        let index = admin.join("index");
+        let before = std::fs::read(&index)?;
+        let tracked = managed.checkout.join("tracked");
+        let original = std::fs::read(&tracked)?;
+        std::fs::write(&tracked, "hidden edit")?;
+
+        let refused = managed.archive(false).await?;
+        assert!(
+            error_text(&refused).contains("uncommitted changes; confirmation required"),
+            "{flag} {refused}"
+        );
+        assert_eq!(std::fs::read_to_string(&tracked)?, "hidden edit");
+        assert_eq!(std::fs::read(index)?, before);
+
+        std::fs::write(tracked, original)?;
+        let archived = managed.archive(false).await?;
+        assert!(archived["error"].is_null(), "{flag} {archived}");
+        managed.assert_archived().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn client_archive_with_corrupt_index_requires_force() -> anyhow::Result<()> {
     let mut managed = Managed::create().await?;
     let gitdir = std::fs::read_to_string(managed.checkout.join(".git"))?;

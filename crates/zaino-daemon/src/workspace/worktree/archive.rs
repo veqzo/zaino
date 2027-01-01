@@ -10,39 +10,62 @@ fn check_checkout(programs: &ProgramTable, repo: &IsolatedCheckout, force: bool)
     let entries = repo
         .run(
             programs,
-            &["ls-files", "--stage", "-z"],
+            &["ls-files", "-v", "--stage", "-z"],
             WorkspaceGitAccess::ReadOnly,
         )
         .context("Cannot verify Git checkout state")?;
-    let submodules = entries
-        .stdout
-        .split(|byte| *byte == 0)
-        .any(|entry| entry.starts_with(b"160000 "));
+    let mut submodules = false;
+    let mut flagged = false;
+    for entry in entries.stdout.split(|byte| *byte == 0) {
+        submodules |= matches!(entry, [_, b' ', rest @ ..] if rest.starts_with(b"160000 "));
+        // -v uses S for skip-worktree and lowercase tags for assume-unchanged.
+        flagged |= matches!(entry.first(), Some(b'S' | b'a'..=b'z'));
+    }
     // Recursive status loads each submodule's own config, so
     // `--ignore-submodules=dirty` keeps it out of the submodules.
-    let status = repo
-        .run(
-            programs,
-            &[
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignore-submodules=dirty",
-            ],
-            WorkspaceGitAccess::ReadOnly,
-        )
-        .context("Cannot verify Git checkout state")?;
+    let status = |checkout: &IsolatedCheckout| {
+        checkout
+            .run(
+                programs,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignore-submodules=dirty",
+                ],
+                WorkspaceGitAccess::ReadOnly,
+            )
+            .context("Cannot verify Git checkout state")
+    };
+    let mut result = status(repo)?;
     if force {
         return Ok(());
+    }
+    // Keep staged changes from the real index. Only a clean result can hide
+    // edits that require a second comparison against an unflagged HEAD.
+    if flagged && result.stdout.is_empty() && result.stderr.is_empty() {
+        let private = IsolatedCheckout {
+            directory: repo.directory.clone(),
+            worktree: repo.worktree.clone(),
+            objects: repo.objects.clone(),
+            index: repo.directory.join("index"),
+        };
+        let read = private.run(
+            programs,
+            &["read-tree", "HEAD"],
+            WorkspaceGitAccess::Mutating,
+        )?;
+        ensure!(read.stderr.is_empty(), "Cannot build private Git index");
+        result = status(&private)?;
     }
     let mut reasons = Vec::new();
     if submodules {
         reasons.push("contains submodules".to_owned());
     }
-    if !status.stdout.is_empty() {
+    if !result.stdout.is_empty() {
         reasons.push("has uncommitted changes".to_owned());
     }
-    for output in [entries, status] {
+    for output in [entries, result] {
         if !output.stderr.is_empty() {
             let warning = crate::git::redact_git_text(output.stderr_lossy().trim());
             reasons.push(format!(

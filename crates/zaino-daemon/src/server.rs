@@ -653,7 +653,10 @@ async fn the_head_timer_follows_a_branch_switch_only_for_a_connected_client() ->
         WS_READ_TIMEOUT,
         None,
         HeadSource::Timer,
-        head_watcher::HeadIntervals::default(),
+        head_watcher::HeadIntervals {
+            head: Duration::from_millis(60),
+            folder: Duration::from_millis(60),
+        },
         heartbeat::SystemClock,
     )
     .await?;
@@ -674,9 +677,10 @@ async fn the_head_timer_follows_a_branch_switch_only_for_a_connected_client() ->
 
     client.close(None).await?;
     while client.next().await.is_some() {}
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     switch("third")?;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // 5x the 60 ms timer: without a connected Client, the timer must stay paused.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(recorded_branch(&registry)?, "second", "no Client, no timer");
 
     let _client = test_client(&server).await?;

@@ -63,6 +63,71 @@ function run(env, command, args) {
 
 const cargo = (...args) => run({}, "cargo", args);
 
+function gitLines(args) {
+  const result = spawnSync("git", args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    env: baseEnv,
+  });
+  if (result.error || result.status !== 0) {
+    return null;
+  }
+  return result.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function changedPathsSinceBase() {
+  let base = null;
+  for (const ref of ["origin/main", "main"]) {
+    const out = gitLines(["merge-base", "HEAD", ref]);
+    if (out && out.length > 0) {
+      base = out[0];
+      break;
+    }
+  }
+  if (!base) {
+    return null;
+  }
+  const sets = [
+    gitLines(["diff", "--name-only", "--diff-filter=ACMR", `${base}...HEAD`]),
+    gitLines(["diff", "--name-only", "--diff-filter=ACMR"]),
+    gitLines(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]),
+    gitLines(["ls-files", "--others", "--exclude-standard"]),
+  ];
+  if (sets.some((set) => set === null)) {
+    return null;
+  }
+  return [...new Set(sets.flat())];
+}
+
+function checkFormatting() {
+  if (mode === "--ci") {
+    cargo("fmt", "--all", "--check");
+    return;
+  }
+  const changed = changedPathsSinceBase();
+  if (changed === null || changed.includes("rustfmt.toml")) {
+    cargo("fmt", "--all", "--check");
+    return;
+  }
+  const rsFiles = changed.filter((file) => file.endsWith(".rs") && fs.existsSync(file));
+  if (rsFiles.length === 0) {
+    return;
+  }
+  if (rsFiles.length > 64) {
+    cargo("fmt", "--all", "--check");
+    return;
+  }
+  const probe = spawnSync("rustfmt", ["--version"], { stdio: "ignore", env: baseEnv });
+  if (probe.error || probe.status !== 0) {
+    cargo("fmt", "--all", "--check");
+    return;
+  }
+  run({}, "rustfmt", ["--check", ...rsFiles]);
+}
+
 function ensureNextest() {
   const result = spawnSync("cargo", ["nextest", "--version"], {
     stdio: "ignore",
@@ -119,7 +184,7 @@ const runsTests = suite === undefined || suite === "tests";
 const runsTidyEarly = runsTests && (runsLint || mode === "--fast");
 
 if (runsLint) {
-  cargo("fmt", "--all", "--check");
+  checkFormatting();
 }
 
 if (runsTidyEarly) {

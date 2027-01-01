@@ -1600,16 +1600,23 @@ enum ProbeStop {
 }
 
 #[tokio::test]
-async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> anyhow::Result<()> {
-    for stop in [
-        ProbeStop::Disconnect,
-        ProbeStop::Shutdown,
-        ProbeStop::Deadline,
-        ProbeStop::StartupFailure,
-    ] {
-        check_probe_cleanup(stop).await?;
-    }
-    Ok(())
+async fn project_probe_reaps_pipe_waiters_after_disconnect() -> anyhow::Result<()> {
+    check_probe_cleanup(ProbeStop::Disconnect).await
+}
+
+#[tokio::test]
+async fn project_probe_reaps_pipe_waiters_after_shutdown() -> anyhow::Result<()> {
+    check_probe_cleanup(ProbeStop::Shutdown).await
+}
+
+#[tokio::test]
+async fn project_probe_reaps_pipe_waiters_after_deadline() -> anyhow::Result<()> {
+    check_probe_cleanup(ProbeStop::Deadline).await
+}
+
+#[tokio::test]
+async fn project_probe_reaps_pipe_waiters_after_startup_failure() -> anyhow::Result<()> {
+    check_probe_cleanup(ProbeStop::StartupFailure).await
 }
 
 async fn check_probe_cleanup(stop: ProbeStop) -> anyhow::Result<()> {

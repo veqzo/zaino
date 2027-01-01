@@ -560,8 +560,9 @@ async fn relay_honors_daemon_detach() -> anyhow::Result<()> {
     daemon
         .send(0, &zaino_protocol::relay::encode(id, &[0]))
         .await?;
-    assert_eq!(daemon.recv_event().await?, Event::Detached(id));
-    assert!(client.recv().await.is_err());
+    let (event, client_result) = tokio::join!(daemon.recv_event(), client.recv());
+    assert_eq!(event?, Event::Detached(id));
+    assert!(client_result.is_err());
     Ok(())
 }
 

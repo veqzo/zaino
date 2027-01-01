@@ -143,10 +143,13 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
     let (server, mut jobs) = start().await?;
     let clock = tokio::spawn(async {
         loop {
-            for _ in 0..100 {
-                tokio::task::yield_now().await;
+            if tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(1)))
+                .await
+                .is_err()
+            {
+                break;
             }
-            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::time::advance(Duration::from_millis(50)).await;
         }
     });
     let pause = |secs| tokio::time::sleep(Duration::from_secs(secs));

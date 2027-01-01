@@ -202,9 +202,15 @@ async fn a_drag_at_the_edge_scrolls_and_copies_rows_that_are_not_drawn(app: &mut
     let above = point(viewport.center().x, viewport.top() - px(30.));
     move_to(&mut fixture, above);
     for _ in 0..400 {
+        if fixture
+            .view
+            .drawn_bounds("session-user-1")
+            .is_some_and(|bounds| bounds.top() >= viewport.top())
+        {
+            break;
+        }
         fixture.advance(16);
     }
-    fixture.wait("session-user-1");
     let first = start_of(fixture.wait("session-user-1"));
     move_to(&mut fixture, first);
     release(&mut fixture, first);
@@ -218,6 +224,13 @@ async fn a_drag_at_the_edge_scrolls_and_copies_rows_that_are_not_drawn(app: &mut
     let below = point(viewport.center().x, viewport.bottom() + px(30.));
     move_to(&mut fixture, below);
     for _ in 0..400 {
+        if fixture
+            .view
+            .drawn_bounds("session-user-80")
+            .is_some_and(|bounds| bounds.bottom() <= viewport.bottom())
+        {
+            break;
+        }
         fixture.advance(16);
     }
     fixture.wait("session-user-80");

@@ -21,39 +21,129 @@ use super::{
     next_session_event, process_alive, send_rpc, wait_agent_pid,
 };
 
-#[tokio::test]
-async fn every_harness_survives_every_bad_behavior() -> anyhow::Result<()> {
+const COVERED_BAD_BEHAVIORS: [BadBehavior; 14] = [
+    BadBehavior::IgnoresCancel,
+    BadBehavior::WaitsForPermissionAfterCancel,
+    BadBehavior::SendsUnknownRequest,
+    BadBehavior::SendsInvalidUtf8Line,
+    BadBehavior::SendsLineAboveLimit,
+    BadBehavior::ClosesStdoutAndLives,
+    BadBehavior::ExitsDuringTurn,
+    BadBehavior::ExitsDuringLoad,
+    BadBehavior::SendsUpdateAfterTurnEnd,
+    BadBehavior::IgnoresStdinEof,
+    BadBehavior::ModelSwitchInvalidatesOption,
+    BadBehavior::RestoresSelectionsBeforePrompt,
+    BadBehavior::CommandChangesMode,
+    BadBehavior::ReportsDifferentSelection,
+];
+
+#[test]
+fn all_bad_behaviors_are_covered() {
+    assert_eq!(COVERED_BAD_BEHAVIORS, BadBehavior::ALL);
     for behavior in BadBehavior::ALL {
         assert_eq!(BadBehavior::from_id(behavior.id()), Some(behavior));
-        for harness in Harness::ALL {
-            if !harness.has_session_config() {
-                continue;
-            }
-            run_case(harness, behavior)
-                .await
-                .with_context(|| format!("{harness} {behavior:?}"))?;
+    }
+}
+
+async fn every_harness_survives(behavior: BadBehavior) -> anyhow::Result<()> {
+    for harness in Harness::ALL {
+        if !harness.has_session_config() {
+            continue;
         }
+        run_case(harness, behavior)
+            .await
+            .with_context(|| format!("{harness} {behavior:?}"))?;
     }
     Ok(())
 }
 
+macro_rules! bad_behavior_test {
+    ($name:ident, $behavior:expr) => {
+        #[tokio::test]
+        async fn $name() -> anyhow::Result<()> {
+            every_harness_survives($behavior).await
+        }
+    };
+}
+
+bad_behavior_test!(
+    every_harness_survives_ignores_cancel,
+    BadBehavior::IgnoresCancel
+);
+bad_behavior_test!(
+    every_harness_survives_waits_for_permission_after_cancel,
+    BadBehavior::WaitsForPermissionAfterCancel
+);
+bad_behavior_test!(
+    every_harness_survives_sends_unknown_request,
+    BadBehavior::SendsUnknownRequest
+);
+bad_behavior_test!(
+    every_harness_survives_sends_invalid_utf8_line,
+    BadBehavior::SendsInvalidUtf8Line
+);
+bad_behavior_test!(
+    every_harness_survives_sends_line_above_limit,
+    BadBehavior::SendsLineAboveLimit
+);
+bad_behavior_test!(
+    every_harness_survives_closes_stdout_and_lives,
+    BadBehavior::ClosesStdoutAndLives
+);
+bad_behavior_test!(
+    every_harness_survives_exits_during_turn,
+    BadBehavior::ExitsDuringTurn
+);
+bad_behavior_test!(
+    every_harness_survives_exits_during_load,
+    BadBehavior::ExitsDuringLoad
+);
+bad_behavior_test!(
+    every_harness_survives_sends_update_after_turn_end,
+    BadBehavior::SendsUpdateAfterTurnEnd
+);
+bad_behavior_test!(
+    every_harness_survives_ignores_stdin_eof,
+    BadBehavior::IgnoresStdinEof
+);
+bad_behavior_test!(
+    every_harness_survives_model_switch_invalidates_option,
+    BadBehavior::ModelSwitchInvalidatesOption
+);
+bad_behavior_test!(
+    every_harness_survives_restores_selections_before_prompt,
+    BadBehavior::RestoresSelectionsBeforePrompt
+);
+bad_behavior_test!(
+    every_harness_survives_command_changes_mode,
+    BadBehavior::CommandChangesMode
+);
+bad_behavior_test!(
+    every_harness_survives_reports_different_selection,
+    BadBehavior::ReportsDifferentSelection
+);
+
 async fn run_case(harness: Harness, behavior: BadBehavior) -> anyhow::Result<()> {
-    let mut test = SessionTestHarness::start().await?;
+    let test = SessionTestHarness::start_with_setup(|home| {
+        let pid_path = home.join("agent.pid");
+        let once_marker = home.join("once.marker");
+        configure_login(harness, home)?;
+        configure_program(home, harness, behavior, &pid_path, &once_marker)?;
+        Ok(())
+    })
+    .await?;
     let home = test.tmp.path().to_path_buf();
     let pid_path = home.join("agent.pid");
-    let once_marker = home.join("once.marker");
-    configure_login(harness, &home)?;
-    configure_program(&home, harness, behavior, &pid_path, &once_marker)?;
-    test = test.restart().await?;
 
     let repo = home.join("repo");
-    let (mut test, mut ws, mut next_id, session_id, mut recorded_pids) =
+    let (test, ws, mut next_id, session_id, mut recorded_pids) =
         start_case(test, &repo, harness, &pid_path).await?;
 
-    run_behavior(
+    let (test, mut ws) = run_behavior(
         behavior,
-        &mut test,
-        &mut ws,
+        test,
+        ws,
         &mut next_id,
         &session_id,
         &pid_path,
@@ -115,71 +205,66 @@ async fn start_case(
 
 async fn run_behavior(
     behavior: BadBehavior,
-    test: &mut SessionTestHarness,
-    ws: &mut WsClient,
+    mut test: SessionTestHarness,
+    mut ws: WsClient,
     next_id: &mut i64,
     session_id: &str,
     pid_path: &Path,
     recorded_pids: &mut Vec<u32>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(SessionTestHarness, WsClient)> {
     match behavior {
         BadBehavior::IgnoresCancel => {
-            check_ignores_cancel(ws, next_id, session_id, recorded_pids).await?;
+            check_ignores_cancel(&mut ws, next_id, session_id, recorded_pids).await?;
         }
         BadBehavior::WaitsForPermissionAfterCancel => {
-            check_waits_for_permission_after_cancel(ws, next_id, session_id).await?;
+            check_waits_for_permission_after_cancel(&mut ws, next_id, session_id).await?;
         }
         BadBehavior::SendsUnknownRequest => {
-            check_sends_unknown_request(ws, next_id, session_id).await?;
+            check_sends_unknown_request(&mut ws, next_id, session_id).await?;
         }
         BadBehavior::SendsInvalidUtf8Line => {
-            check_sends_invalid_utf8_line(ws, next_id, session_id).await?;
+            check_sends_invalid_utf8_line(&mut ws, next_id, session_id).await?;
         }
         BadBehavior::SendsLineAboveLimit => {
-            check_sends_line_above_limit(ws, next_id, session_id).await?;
+            check_sends_line_above_limit(&mut ws, next_id, session_id).await?;
         }
         BadBehavior::ClosesStdoutAndLives => {
-            check_closes_stdout_and_lives(ws, next_id, session_id, recorded_pids).await?;
+            check_closes_stdout_and_lives(&mut ws, next_id, session_id, recorded_pids).await?;
         }
         BadBehavior::ExitsDuringTurn => {
-            check_exits_during_turn(ws, next_id, session_id, recorded_pids).await?;
+            check_exits_during_turn(&mut ws, next_id, session_id, recorded_pids).await?;
         }
         BadBehavior::ExitsDuringLoad => {
-            let owned_test = std::mem::replace(test, SessionTestHarness::start().await?);
-            let owned_ws = std::mem::replace(ws, test.connect().await?);
             let (new_test, new_ws, new_next_id) =
-                check_failed_load(owned_test, owned_ws, session_id, pid_path, recorded_pids)
-                    .await?;
-            *test = new_test;
-            *ws = new_ws;
+                check_failed_load(test, ws, session_id, pid_path, recorded_pids).await?;
+            test = new_test;
+            ws = new_ws;
             *next_id = new_next_id;
         }
         BadBehavior::SendsUpdateAfterTurnEnd => {
-            check_sends_update_after_turn_end(ws, next_id, session_id).await?;
+            check_sends_update_after_turn_end(&mut ws, next_id, session_id).await?;
         }
         BadBehavior::IgnoresStdinEof => {
-            check_ignores_stdin_eof(ws, next_id, session_id, recorded_pids).await?;
+            check_ignores_stdin_eof(&mut ws, next_id, session_id, recorded_pids).await?;
         }
         BadBehavior::ModelSwitchInvalidatesOption => {
-            check_model_switch_invalidates_option(ws, next_id, session_id).await?;
+            check_model_switch_invalidates_option(&mut ws, next_id, session_id).await?;
         }
         BadBehavior::RestoresSelectionsBeforePrompt => {
-            let owned_test = std::mem::replace(test, SessionTestHarness::start().await?);
-            let owned_ws = std::mem::replace(ws, test.connect().await?);
             let (new_test, new_ws, new_next_id) =
-                check_restored_selections(owned_test, owned_ws, *next_id, session_id).await?;
-            *test = new_test;
-            *ws = new_ws;
+                check_restored_selections(test, ws, *next_id, session_id).await?;
+            test = new_test;
+            ws = new_ws;
             *next_id = new_next_id;
         }
         BadBehavior::CommandChangesMode => {
-            check_command_changes_mode(test, ws, next_id, session_id).await?;
+            check_command_changes_mode(&test, &mut ws, next_id, session_id).await?;
         }
         BadBehavior::ReportsDifferentSelection => {
-            check_reports_different_selection(ws, next_id, session_id).await?;
+            check_reports_different_selection(&mut ws, next_id, session_id).await?;
         }
     }
-    Ok(())
+    Ok((test, ws))
 }
 
 async fn finish_case(

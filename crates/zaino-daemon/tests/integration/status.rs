@@ -1560,7 +1560,7 @@ fn status_and_drift_honor_claude_config_dir_without_zaino_home() {
     .expect("write root rule");
     fs::write(
         store.join("mcp/context7.toml"),
-        "command = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n",
+        "command = \"synthetic-mcp-bin\"\nargs = [\"--test\"]\n",
     )
     .expect("write mcp");
 

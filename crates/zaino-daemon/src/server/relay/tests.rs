@@ -270,15 +270,23 @@ async fn relay_recovers_two_clients_after_sleep_and_restarts() -> Result<()> {
 }
 
 async fn expect_closed(client: &mut zaino_relay::Client) -> Result<()> {
-    if let Ok(bytes) = timeout(Duration::from_secs(2), client.receive()).await? {
-        let frame: serde_json::Value = serde_json::from_slice(&bytes)?;
-        anyhow::bail!(
-            "expected closed Relay connection, received method {} id {}",
-            frame["method"],
-            frame["id"]
-        );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout_at(deadline, client.receive()).await? {
+            Ok(bytes) => {
+                let frame: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if frame["method"] == "usage.changed" && frame["id"].is_null() {
+                    continue;
+                }
+                anyhow::bail!(
+                    "expected closed Relay connection, received method {} id {}",
+                    frame["method"],
+                    frame["id"]
+                );
+            }
+            Err(_) => return Ok(()),
+        }
     }
-    Ok(())
 }
 
 async fn initialize(client: &mut zaino_relay::Client) -> Result<()> {

@@ -137,9 +137,11 @@ async fn pair() -> anyhow::Result<(zaino_relay::Connection, zaino_relay::Connect
 
 #[tokio::test]
 async fn simultaneous_large_frames() -> anyhow::Result<()> {
-    let (daemon, client) = pair().await?;
-    let id = client.client_id();
-    let exchange = |mut peer: zaino_relay::Connection, byte: u8| async move {
+    async fn exchange(
+        peer: &mut zaino_relay::Connection,
+        id: zaino_protocol::relay::ClientId,
+        byte: u8,
+    ) -> anyhow::Result<()> {
         // A maximum-size RPC frame takes 17 Noise records.
         for _ in 0..17 {
             peer.send(id, &vec![byte; 65535]).await?;
@@ -147,10 +149,12 @@ async fn simultaneous_large_frames() -> anyhow::Result<()> {
         for _ in 0..17 {
             assert_eq!(peer.recv().await?.1, vec![3 - byte; 65535]);
         }
-        Ok::<_, anyhow::Error>(())
-    };
+        Ok(())
+    }
+    let (mut daemon, mut client) = pair().await?;
+    let id = client.client_id();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::try_join!(exchange(daemon, 1), exchange(client, 2))
+        tokio::try_join!(exchange(&mut daemon, id, 1), exchange(&mut client, id, 2))
     })
     .await??;
     Ok(())

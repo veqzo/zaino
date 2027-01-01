@@ -543,7 +543,7 @@ async fn server(
     .await
 }
 
-async fn fixture(
+pub(super) async fn fixture(
     scenario: &str,
 ) -> anyhow::Result<(watch::Sender<i64>, SessionTestHarness, WsClient, Value)> {
     let (clock, _) = watch::channel(START);
@@ -1108,7 +1108,7 @@ async fn paused_schedules_stay_unchanged_until_resume_skips_elapsed_ticks() -> a
     Ok(())
 }
 
-mod schedules;
+pub(super) mod schedules;
 
 #[tokio::test]
 async fn damaged_registry_disables_only_triggers() -> anyhow::Result<()> {

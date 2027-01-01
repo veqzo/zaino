@@ -104,6 +104,22 @@ pub(crate) async fn connect(addr: SocketAddr, auth: &DaemonAuth) -> anyhow::Resu
         DEADLINE,
         connect_async_with_config(request, Some(config), false),
     )
-    .await??;
+    .await?
+    .map_err(|err| match err {
+        tokio_tungstenite::tungstenite::Error::Io(io)
+            if io.kind() == std::io::ErrorKind::ConnectionRefused =>
+        {
+            anyhow::anyhow!("no running Daemon at {addr}: {io}")
+        }
+        tokio_tungstenite::tungstenite::Error::Http(response)
+            if matches!(response.status().as_u16(), 401 | 403) =>
+        {
+            anyhow::anyhow!(
+                "Daemon refused the authentication token (HTTP {})",
+                response.status()
+            )
+        }
+        other => anyhow::Error::from(other),
+    })?;
     Ok(daemon)
 }

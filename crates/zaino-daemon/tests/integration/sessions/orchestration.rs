@@ -512,6 +512,13 @@ async fn mcp_cannot_set_trigger_mode() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn child_result_resumes_trigger_mode_after_restart() -> anyhow::Result<()> {
+    for case in ["spent", "paused", "deleted", "expired", "damaged"] {
+        result_after_restart(case).await?;
+    }
+    Ok(())
+}
+
+async fn result_after_restart(case: &str) -> anyhow::Result<()> {
     let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
     let (daemon, mut ws, parent, server) = lead_with_clock(&["--echo-mode"], Some(rx)).await?;
     let item = send_rpc(
@@ -529,10 +536,46 @@ async fn child_result_resumes_trigger_mode_after_restart() -> anyhow::Result<()>
     wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
     let created = child(&daemon, &mut ws, &server).await?;
     idle(&server, &created["id"]).await?;
-    let daemon = daemon.restart().await?;
+    if matches!(case, "paused" | "deleted") {
+        let method = if case == "paused" {
+            "heartbeat.pause"
+        } else {
+            "heartbeat.delete"
+        };
+        let reply = send_rpc(
+            &mut ws,
+            15,
+            method,
+            Some(json!({"id":item["result"]["id"]})),
+        )
+        .await?;
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    daemon.handle.shutdown().await;
+    if case == "expired" {
+        clock.send_replace(1_800_007_201);
+    }
+    if case == "damaged" {
+        std::fs::write(daemon.tmp.path().join("data/heartbeats.json"), b"{bad")?;
+    }
+    let daemon = SessionTestHarness::start_with_options(
+        daemon.tmp,
+        false,
+        None,
+        None,
+        None,
+        None,
+        Some(clock.subscribe()),
+    )
+    .await?;
     let mut ws = daemon.connect().await?;
     initialize_v3(&mut ws, 1).await?;
     forwarded(&mut ws, &parent, "echo:first mode=default").await?;
+    let expected = if case == "spent" {
+        "mode=plan"
+    } else {
+        "mode=default"
+    };
     let replay = send_rpc(
         &mut ws,
         11,
@@ -546,11 +589,83 @@ async fn child_result_resumes_trigger_mode_after_restart() -> anyhow::Result<()>
             .context("events")?
             .iter()
             .any(|e| {
-                e["event"]["text"].as_str().is_some_and(|s| {
-                    s.contains("echo:first mode=default") && s.ends_with("mode=plan")
-                })
+                e["event"]["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("echo:first mode=default") && s.ends_with(expected))
             }),
-        "{replay}"
+        "{case}: {replay}"
+    );
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_body_uses_the_turn_at_dispatch() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
+    let item = send_rpc(&mut ws,10,"heartbeat.create",Some(json!({"session_id":parent["id"],"prompt":"wait for child","trigger":{"at":1_800_000_001},"max_runs":1}))).await?;
+    assert!(item["error"].is_null(), "{item}");
+    let url = reqwest::Url::parse(server["url"].as_str().context("url")?)?;
+    let addr = url.authority();
+    let auth = server["headers"]["Authorization"]
+        .as_str()
+        .context("auth")?;
+    let body = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"archive_workspace","arguments":{"force":true}}}).to_string();
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let header = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth}\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    let mut ready = [0; 25];
+    tokio::time::timeout(WATCHDOG, stream.read_exact(&mut ready)).await??;
+    assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+    clock.send(1_800_000_001)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    stream.write_all(body.as_bytes()).await?;
+    let mut response = String::new();
+    tokio::time::timeout(WATCHDOG, stream.read_to_string(&mut response)).await??;
+    assert!(
+        response.contains("Unattended turn denied interactive permission"),
+        "{response}"
+    );
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_mode_refusal_reaches_trigger_history() -> anyhow::Result<()> {
+    let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
+    register_fake_harness(&daemon.handle, "echo", None, Vec::new());
+    let item = send_rpc(&mut ws,10,"heartbeat.create",Some(json!({"session_id":parent["id"],"prompt":"wait for child","trigger":{"at":1_800_000_001},"max_runs":1}))).await?;
+    clock.send(1_800_000_001)?;
+    wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    let home = daemon.tmp.path();
+    std::fs::write(home.join(".zaino/roles/build.toml"), "name = 'Build'\n")?;
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.build]\nharness='fake'\n",
+    )?;
+    std::fs::write(home.join("config/active-lineup.toml"), "id='team'\n")?;
+    let error = refused(
+        &server,
+        "create_session",
+        json!({"role":"build","prompt":"first"}),
+    )
+    .await?;
+    assert!(error.contains("prompt failed"), "{error}");
+    let history = send_rpc(
+        &mut ws,
+        11,
+        "heartbeat.history",
+        Some(json!({"id":item["result"]["id"]})),
+    )
+    .await?;
+    assert_eq!(
+        history["result"][0]["reason"], "mode_unavailable",
+        "{history}"
     );
     daemon.handle.shutdown().await;
     Ok(())

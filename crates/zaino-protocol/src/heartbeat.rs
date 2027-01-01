@@ -116,6 +116,7 @@ pub struct HeartbeatRun {
 #[serde(rename_all = "snake_case")]
 pub enum DenialReason {
     /// The Harness did not offer, accept or keep the required mode.
+    #[serde(alias = "unsafe_harness", alias = "asking_mode_unavailable")]
     ModeUnavailable,
     /// A tool requested interactive approval.
     InteractivePermissionRequired,

@@ -110,9 +110,8 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
     };
     let auth = auth.to_owned();
     let startup = state.sessions.discovery.lookup(&auth);
-    let live = state.sessions.caller(&auth).await;
     let has_orchestration = state.sessions.caller_has_orchestration(&auth).await;
-    if live.is_none() && startup.is_none() {
+    if has_orchestration.is_none() && startup.is_none() {
         return empty(StatusCode::UNAUTHORIZED);
     }
     // A Session without the orchestration Role must never access `/mcp`, during startup or when live.
@@ -157,7 +156,8 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
         Some("tools/call") if is_display && (id.is_string() || id.is_number()) => {
-            let Some((caller, _, _calls, _session_cancel)) = live else {
+            let Some((caller, _, _calls, _session_cancel)) = state.sessions.caller(&auth).await
+            else {
                 return empty(StatusCode::UNAUTHORIZED);
             };
             match super::display::execute(state, &caller, &input["params"], &auth).await {
@@ -168,7 +168,8 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             }
         }
         Some("tools/call") if id.is_string() || id.is_number() => {
-            let Some((caller, run, calls, session_cancel)) = live else {
+            let Some((caller, run, calls, session_cancel)) = state.sessions.caller(&auth).await
+            else {
                 return empty(StatusCode::UNAUTHORIZED);
             };
             match execute(

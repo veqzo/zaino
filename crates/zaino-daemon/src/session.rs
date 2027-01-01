@@ -178,6 +178,7 @@ pub(crate) enum SessionError {
 struct ActiveTurn {
     id: u64,
     cancel_requested: bool,
+    restoring_mode: bool,
     deferred_permissions: Vec<PermissionRequest>,
     /// Keeps Usage limits fresh while the turn runs.
     _usage_demand: Option<crate::usage::UsageDemand>,

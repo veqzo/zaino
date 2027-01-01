@@ -165,6 +165,8 @@ impl PromptCompletion {
         result_ready: &tokio::sync::Notify,
     ) {
         let Self { turn_id, forward } = self;
+        let _lifecycle = entry_bg.lifecycle.lock().await;
+        SessionManager::restore_after_turn(entry_bg, turn_id).await;
         let mut guard = entry_bg.record.lock().await;
         if guard.dto.archived
             || guard.dto.state == SessionStateKind::Error
@@ -740,9 +742,10 @@ fn stored_selections(guard: &super::SessionRecord) -> Vec<(SelectionKind, String
     if let Some(selection) = &guard.dto.model {
         stored.push((SelectionKind::Model, selection.current_id.clone()));
     }
-    if let Some(mode) = &guard.restore_mode {
-        stored.push((SelectionKind::Mode, mode.clone()));
-    } else if let Some(selection) = &guard.dto.mode {
+    // A pending restore must go through strict prompt admission, not best-effort resume.
+    if guard.restore_mode.is_none()
+        && let Some(selection) = &guard.dto.mode
+    {
         stored.push((SelectionKind::Mode, selection.current_id.clone()));
     }
     stored

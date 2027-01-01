@@ -156,6 +156,9 @@ impl Entry {
         {
             item.runs -= 1;
         }
+        if item.pause_reason.as_deref() == Some("manual") {
+            return;
+        }
         let reason = match outcome {
             RunOutcome::Missing => "Session missing",
             RunOutcome::Archived => "Session archived",
@@ -173,6 +176,7 @@ struct Request {
     reply: oneshot::Sender<Reply>,
 }
 enum Operation {
+    ResultMode(String, i64),
     CreateSelf(HeartbeatCreate, Option<String>, String, Option<String>),
     DeleteSelf(String, String),
     Create(Target, Option<String>, Option<String>),
@@ -280,13 +284,23 @@ impl<C: Clock> Engine<C> {
         operation: Operation,
         running: &mut HashMap<tokio::task::Id, ActiveRun>,
     ) -> Reply {
-        let mut updated = self.registry.clone();
         let now = self.clock.now();
+        let mut updated = self.registry.clone();
         let active_ids: HashSet<String> =
             running.values().map(|a| a.run.heartbeat.clone()).collect();
         let mut created: Option<(String, Option<String>)> = None;
         let mut deleted: Option<String> = None;
         let reply = match operation {
+            Operation::ResultMode(id, start) => {
+                let mode = self
+                    .registry
+                    .entries
+                    .iter()
+                    .find(|e| e.item.id == id && e.item.pause_reason.as_deref() != Some("manual"))
+                    .filter(|_| (start..start.saturating_add(RUN_TIMEOUT_SECS)).contains(&now))
+                    .and_then(|e| e.item.config.mode());
+                return Ok(serde_json::json!(mode));
+            }
             Operation::CreateSelf(config, target, root, created_by) => {
                 let item = updated.create_self(config, root, target, created_by.clone(), now)?;
                 created = Some(("heartbeat".into(), created_by));
@@ -472,6 +486,7 @@ impl<C: Clock> Engine<C> {
                 budget.remaining += 1;
             }
             if entry.item.config.schedule()
+                && entry.item.pause_reason.as_deref() != Some("manual")
                 && self
                     .sessions
                     .as_ref()
@@ -531,7 +546,9 @@ impl<C: Clock> Engine<C> {
         }
         if self.reserve(index, at, busy).await? {
             let item = &self.registry.entries[index].item;
+            let started_at = self.clock.now();
             let run = Run {
+                started_at: Some(started_at),
                 root: None,
                 mode: item.config.mode().map(str::to_owned),
                 heartbeat: item.id.clone(),
@@ -544,7 +561,7 @@ impl<C: Clock> Engine<C> {
                 prompt.clone_from(&state.pending);
             }
             let cancel = CancellationToken::new();
-            let deadline = self.clock.now().saturating_add(RUN_TIMEOUT_SECS);
+            let deadline = started_at.saturating_add(RUN_TIMEOUT_SECS);
             let task = tasks.spawn(wake(config, run.clone(), cancel.clone()));
             running.insert(
                 task.id(),
@@ -815,6 +832,7 @@ mod tests {
                 id,
                 ActiveRun {
                     run: Run {
+                        started_at: None,
                         root: None,
                         mode: None,
                         heartbeat: engine.registry.entries[2].item.id.clone(),
@@ -1023,6 +1041,7 @@ mod tests {
         state.ready = true;
         assert!(engine.reserve(0, 0, false).await?);
         let run = Run {
+            started_at: None,
             root: None,
             mode: None,
             heartbeat: engine.registry.entries[0].item.id.clone(),
@@ -1235,7 +1254,8 @@ mod tests {
                 "history": [{
                     "scheduled_at": 60,
                     "outcome": "failed"
-                }]
+                }, {"scheduled_at": 70, "outcome":"refused", "reason":"unsafe_harness"},
+                {"scheduled_at": 80, "outcome":"refused", "reason":"asking_mode_unavailable"}]
             }]
         });
         std::fs::write(&path, serde_json::to_vec(&legacy)?)?;
@@ -1243,6 +1263,9 @@ mod tests {
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].item.created_by, None);
         assert_eq!(loaded.entries[0].history[0].cancelled_reason, None);
+        for attempt in &loaded.entries[0].history[1..3] {
+            assert_eq!(attempt.reason, Some(DenialReason::ModeUnavailable));
+        }
         Ok(())
     }
 
@@ -1258,6 +1281,7 @@ mod tests {
             id,
             ActiveRun {
                 run: Run {
+                    started_at: None,
                     root: None,
                     mode: None,
                     heartbeat: engine.registry.entries[0].item.id.clone(),

@@ -187,7 +187,10 @@ impl SessionManager {
 
     /// One consumer serializes deliveries. If a parent is busy, its turn
     /// completion wakes this loop again. Never hold both Session locks.
-    pub(crate) async fn forward_results(self: Arc<Self>) {
+    pub(crate) async fn forward_results(
+        self: Arc<Self>,
+        result_mode: impl AsyncFn(&super::Run) -> Option<String>,
+    ) {
         if self.wait_loaded().await.is_err() {
             return;
         }
@@ -196,13 +199,17 @@ impl SessionManager {
             self.result_ready.notified().await;
             let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
             for entry in entries {
-                self.forward_next_result(&entry).await;
+                self.forward_next_result(&entry, &result_mode).await;
             }
         }
     }
 
-    async fn forward_next_result(self: &Arc<Self>, entry: &super::SessionEntry) {
-        let (parent, session_id, turn, message, run) = {
+    async fn forward_next_result(
+        self: &Arc<Self>,
+        entry: &super::SessionEntry,
+        result_mode: &impl AsyncFn(&super::Run) -> Option<String>,
+    ) {
+        let (parent, session_id, turn, message, mut run) = {
             let mut guard = entry.record.lock().await;
             let Some(receipt) = guard.pending_results.front().cloned() else {
                 return;
@@ -265,6 +272,9 @@ impl SessionManager {
             }
         };
         if !delivered {
+            if let Some(origin) = &mut run {
+                origin.mode = result_mode(origin).await;
+            }
             match self
                 .submit(
                     &parent,

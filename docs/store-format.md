@@ -154,7 +154,11 @@ All three create commands accept `--mode <id>`. The optional `config.mode` field
 
 The Daemon denies permission requests. Repository rules and hooks still apply. A mode that skips prompts runs every command. A PR Watch prompt includes text from other people.
 
-Before switching modes, the Daemon saves the user's mode in the optional `restore_mode` field in the Session's `meta.json`. A failed restore blocks the next interactive prompt and keeps the saved mode for retry. Pending child results can include the trigger Session ID (`run.root`) and mode (`run.mode`). Older receipts without these fields use the default.
+The Daemon preserves the user's mode in the optional `restore_mode` field in the Session's `meta.json`. It restores the mode at turn end and checks it again before the next interactive prompt. If restoration still fails, the prompt fails and the saved choice remains. An explicit user mode change replaces that choice.
+
+Pending child results can include the trigger Session ID (`run.root`), mode (`run.mode`) and start time in Unix seconds (`run.started_at`). Older receipts use `run.scheduled_at` for the start time. Without a trigger Session ID or mode, the result uses the default. The override expires two hours after the run starts. A manual pause, deletion or unreadable registry also makes result delivery use the default.
+
+The Daemon reads the old history reasons `unsafe_harness` and `asking_mode_unavailable` as `mode_unavailable`.
 
 A Schedule stores the source Workspace ID and Role. At each run the Daemon reads the active Lineup. A Usage reset trigger watches the Harness assigned at creation. Up to ten Schedules can be active, including Schedules waiting for automatic resume after a Usage limit. Manual pause releases a slot.
 

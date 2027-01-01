@@ -396,9 +396,15 @@ impl SessionManager {
         entry: &Arc<SessionEntry>,
         guard: &mut SessionRecord,
     ) {
-        if guard.active_turn.is_some()
+        if guard
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| !turn.restoring_mode)
             && let Some(context) = &guard.unattended
-            && guard.dto.mode.as_ref().map(|m| m.current_id.as_str()) != context.required.as_deref()
+            && match context.required.as_deref() {
+                Some(required) => !guard.has_mode(required),
+                None => guard.dto.mode.is_some(),
+            }
         {
             self.deny(guard, zaino_protocol::DenialReason::ModeUnavailable);
             let id = guard.dto.id.clone();

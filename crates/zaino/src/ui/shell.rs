@@ -608,9 +608,8 @@ impl ZainoShell {
         let reduce_motion = cx.reduce_motion();
         let pins = self.settings_page.read(cx).usage_pins();
         let now_epoch_seconds = self.clock.read(cx).millis(cx.background_executor().now()) / 1000;
-        let usage_sidebar =
-            usage::sidebar_snapshot_from(self, reduce_motion, pins, now_epoch_seconds);
-        let usage_table = usage::table_snapshot_from(self, reduce_motion);
+        let (usage_sidebar, usage_table) =
+            usage::display::snapshots(self, reduce_motion, pins, now_epoch_seconds);
         let lineups = lineups::lineups_snapshot_from(self, reduce_motion);
         let panel_key = workspaces::right_panel_key(self);
         let panel = self.view_models.right_panel.as_ref();
@@ -1570,7 +1569,8 @@ impl ZainoShell {
             .and_then(|session| session.progress.as_ref()?.github.last_updated_ms);
         self.clock.update(cx, |clock, cx| {
             if window_visible {
-                clock.show(now, self.sync.next_change(now), updated, cx);
+                let next = self.next_label_change(now, clock.millis(now));
+                clock.show(now, next, updated, cx);
             } else {
                 clock.hide();
             }

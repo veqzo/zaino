@@ -52,7 +52,9 @@ fn window(group: &str, bucket: &Value) -> Option<UsageWindow> {
     } else {
         let remaining = bucket["remaining_fraction"]
             .as_f64()
-            .filter(|pct| (0.0..=1.0).contains(pct))?;
+            // agy 1.6.4 can report 1.0077 remaining.
+            .filter(|pct| (0.0..=1.01).contains(pct))?
+            .min(1.0);
         (
             Some((1.0 - remaining) * 100.0),
             reset_timestamp(&bucket["reset_time"]),
@@ -65,4 +67,16 @@ fn window(group: &str, bucket: &Value) -> Option<UsageWindow> {
         used_percent,
         resets_at_epoch_seconds: reset,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn usage_reset_tolerates_small_surplus_only() {
+        for (fraction, expected) in [(-0.01, None), (1.1, None), (2.0, None), (1.0077, Some(0.0))] {
+            let bucket = serde_json::json!({"id":"a","window":"5h","remaining_fraction":fraction});
+            let used = super::window("models", &bucket).and_then(|window| window.used_percent);
+            assert_eq!(used, expected);
+        }
+    }
 }

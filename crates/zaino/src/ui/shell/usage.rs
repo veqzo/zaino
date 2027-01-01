@@ -25,6 +25,7 @@ use super::ZainoShell;
 
 pub(super) use suggestions::{QuietSuggestion, render_quiet_suggestion};
 
+pub(super) mod display;
 pub(super) mod line;
 mod rows;
 pub(crate) mod suggestions;
@@ -285,22 +286,6 @@ pub(super) struct UsageSidebar {
     model: Option<Subscription>,
 }
 
-pub(super) fn sidebar_snapshot_from(
-    shell: &ZainoShell,
-    reduce_motion: bool,
-    pins: Option<Vec<String>>,
-    now_epoch_seconds: u64,
-) -> UsageSidebarSnapshot {
-    UsageSidebarSnapshot {
-        observed: shell.usage.observed.arc(),
-        pins,
-        pins_open: shell.usage.pins_open,
-        pin_selected: shell.usage.pin_selected,
-        now_epoch_seconds,
-        reduce_motion,
-    }
-}
-
 impl UsageSidebar {
     pub(super) fn new(
         shell: &Entity<ZainoShell>,
@@ -356,18 +341,6 @@ pub(super) struct UsageTable {
     snapshot: Option<UsageTableSnapshot>,
     fill: Option<Tween>,
     model: Option<Subscription>,
-}
-
-pub(super) fn table_snapshot_from(shell: &ZainoShell, reduce_motion: bool) -> UsageTableSnapshot {
-    UsageTableSnapshot {
-        observed: shell.usage.observed.arc(),
-        refresh: shell.usage.refresh,
-        task_busy: shell.usage.task.is_some(),
-        reduce_motion,
-        visible: shell.state.route == crate::model::NavRoute::Lineups,
-        #[cfg(test)]
-        frozen_fill: shell.usage.frozen_fill,
-    }
 }
 
 impl UsageTable {

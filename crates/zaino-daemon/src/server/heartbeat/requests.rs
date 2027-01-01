@@ -2,14 +2,16 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 use zaino_protocol::{
-    AttentionKind, HeartbeatId, JsonRpcError as Error, JsonRpcNotification, Method,
-    NOTIFY_SESSION_ATTENTION, SCHEDULE_REQUEST_WAITING, ScheduleCreate, ScheduleRequest,
+    AttentionKind, HeartbeatId, JsonRpcError as Error, JsonRpcNotification, MAX_FRAME_SIZE_BYTES,
+    Method, NOTIFY_SESSION_ATTENTION, SCHEDULE_REQUEST_WAITING, ScheduleCreate, ScheduleRequest,
     ScheduleRequestApprove, SessionAttention, TimeTrigger,
 };
 
-use super::{Registry, Reply, SessionManager, Target};
+use super::{Registry, Reply, SessionManager, Target, next_time};
 
 pub(super) const MAX_SCHEDULE_REQUESTS: usize = 10;
+/// Leaves room in one frame for the JSON-RPC envelope of the list.
+const MAX_REQUEST_BYTES: usize = MAX_FRAME_SIZE_BYTES / 2;
 
 pub(super) fn request_hash(config: &ScheduleCreate, repo: &str) -> Result<String, Error> {
     let payload = json!({ "config": config, "repo": repo });
@@ -56,18 +58,24 @@ impl Registry {
         requested_by: String,
         now: i64,
     ) -> Result<(ScheduleRequest, u64), Error> {
-        Target::Schedule(config.clone()).validate()?;
+        let target = Target::Schedule(config.clone());
+        target.validate()?;
+        target.check_field_sizes()?;
+        let never_runs = next_time(&config.trigger, config.timezone.as_deref(), now)?.is_none()
+            && config.trigger != TimeTrigger::OnUsageLimitReset;
+        if never_runs {
+            return Err(Error::invalid_params("time must be in the future"));
+        }
         if self.schedule_requests.len() >= MAX_SCHEDULE_REQUESTS {
             return Err(Error::invalid_params(
                 "waiting Schedule request limit reached",
             ));
         }
         let content_hash = request_hash(&config, &repo)?;
-        self.last_id = self
+        let seq = self
             .last_id
             .checked_add(1)
             .ok_or_else(|| Error::internal_error("trigger IDs exhausted"))?;
-        let seq = self.last_id;
         let request = ScheduleRequest {
             id: seq.to_string(),
             config,
@@ -77,7 +85,15 @@ impl Registry {
             content_hash,
             state: SCHEDULE_REQUEST_WAITING.to_owned(),
         };
-        self.schedule_requests.push(request.clone());
+        let mut waiting = self.schedule_requests.clone();
+        waiting.push(request.clone());
+        if serde_json::to_vec(&waiting).map_or(true, |bytes| bytes.len() > MAX_REQUEST_BYTES) {
+            return Err(Error::invalid_params(
+                "waiting Schedule requests are too large",
+            ));
+        }
+        self.schedule_requests = waiting;
+        self.last_id = seq;
         Ok((request, seq))
     }
 
@@ -329,6 +345,57 @@ mod tests {
                 Some(json!({"id": request.id, "kind": "schedule_request"}))
             )]
         );
+        Ok(())
+    }
+
+    fn schedule(fields: Value) -> anyhow::Result<ScheduleCreate> {
+        let mut config = json!({
+            "workspace_id": "ws1", "role": "lead", "prompt": "audit",
+            "trigger": {"cron": "* * * * *"}
+        });
+        for (key, value) in fields.as_object().into_iter().flatten() {
+            config[key] = value.clone();
+        }
+        Ok(serde_json::from_value(config)?)
+    }
+
+    #[test]
+    fn a_request_that_cannot_run_or_list_is_not_stored() -> anyhow::Result<()> {
+        let padded_cron = format!("{}0 * * * *", "0,".repeat(200));
+        for fields in [
+            json!({"role": "r".repeat(257)}),
+            json!({"timezone": "z".repeat(65)}),
+            json!({"trigger": {"cron": padded_cron}}),
+            json!({"trigger": {"cron": "never"}}),
+            json!({"timezone": "Mars/Olympus"}),
+            json!({"trigger": {"at": 50}}),
+        ] {
+            let mut registry = Registry::default();
+            let config = schedule(fields.clone())?;
+            assert!(
+                registry
+                    .store_schedule_request(config, "/repo".into(), "s1".into(), 100)
+                    .is_err(),
+                "{fields}"
+            );
+            assert!(registry.schedule_requests.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn waiting_requests_fit_in_one_frame() -> anyhow::Result<()> {
+        let mut registry = Registry::default();
+        // Each control character takes six bytes on the wire.
+        let config = schedule(json!({"prompt": "\u{1}".repeat(32 * 1024)}))?;
+        for _ in 0..MAX_SCHEDULE_REQUESTS {
+            drop(registry.store_schedule_request(config.clone(), "/repo".into(), "s1".into(), 0));
+        }
+        let listed = registry
+            .list_schedule_requests(None)
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        assert!(!registry.schedule_requests.is_empty());
+        assert!(serde_json::to_vec(&listed)?.len() < zaino_protocol::MAX_FRAME_SIZE_BYTES / 2 + 1);
         Ok(())
     }
 

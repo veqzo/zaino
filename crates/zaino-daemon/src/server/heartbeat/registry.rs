@@ -2,6 +2,9 @@ use super::{Entry, Method, Reply, Value, pr_watch};
 use super::{Error, Registry, Target, TimeTrigger, next_time};
 use serde::Serialize;
 use zaino_protocol::{Heartbeat, HeartbeatId};
+
+const MAX_NAME: usize = 256;
+const MAX_ZONE: usize = 64;
 pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::Result<Registry> {
     let mut registry: Registry = match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.is_file() => super::storage::decode(&tokio::fs::read(path).await?)?,
@@ -197,6 +200,30 @@ impl Target {
         }
     }
 
+    /// Applied to new values only: an older stored trigger must still load.
+    pub(super) fn check_field_sizes(&self) -> Result<(), Error> {
+        let (role, workspace) = match self {
+            Self::Schedule(c) => (c.role.as_str(), c.workspace_id.as_str()),
+            _ => ("", ""),
+        };
+        let cron = match self.trigger() {
+            Some(TimeTrigger::Cron(pattern)) => pattern.as_str(),
+            _ => "",
+        };
+        let fields = [
+            ("Role", role, MAX_NAME),
+            ("Workspace ID", workspace, MAX_NAME),
+            ("time zone", self.timezone().unwrap_or_default(), MAX_ZONE),
+            ("cron", cron, MAX_NAME),
+        ];
+        match fields.iter().find(|(_, value, limit)| value.len() > *limit) {
+            Some((name, _, limit)) => Err(Error::invalid_params(format!(
+                "Expected a {name} of at most {limit} bytes"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), Error> {
         self.validate_limit(1000)
     }
@@ -274,6 +301,7 @@ impl Registry {
         now: i64,
         running: &std::collections::HashSet<String>,
     ) -> Reply {
+        config.check_field_sizes()?;
         if config.schedule() {
             self.check_capacity(running)?;
         } else if self
@@ -386,6 +414,7 @@ impl Registry {
         } else {
             1000
         })?;
+        config.check_field_sizes()?;
         if entry.item.pause_reason.as_deref() == Some("Session archived") {
             return Err(Error::invalid_params("Session archived"));
         }

@@ -5612,6 +5612,41 @@ async fn composer_shows_failed_completion_reason(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn composer_remeasures_height_after_completion_error_clears(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let detail = "completion index unavailable";
+    fixture.client.set_complete_paths_error(Some(detail.into()));
+    fixture.open_session();
+    fixture.click("session-composer");
+    let read_height = |fixture: &Fixture| {
+        fixture.root_shell.read_with(&fixture.view, |shell, _| {
+            shell.workspace_shell.sessions.composer_height.get()
+        })
+    };
+    fixture.wait_until("initial composer height", |fixture| {
+        read_height(fixture).is_some()
+    });
+    let initial_height = read_height(&fixture).expect("initial composer height");
+    fixture.view.simulate_input("read @lib");
+    let error = crate::daemon_client::DaemonClientError::Transport {
+        detail: detail.into(),
+    }
+    .to_string();
+    let selector: &'static str = format!("completion-error-{error}").leak();
+    fixture.wait(selector);
+    fixture.wait_until("taller composer with completion error", |fixture| {
+        read_height(fixture).is_some_and(|height| height > initial_height)
+    });
+    let error_height = read_height(&fixture).expect("composer height with error");
+    fixture.view.simulate_keystrokes("home");
+    fixture.view.simulate_input("x");
+    assert!(fixture.view.drawn_bounds(selector).is_none());
+    fixture.wait_until("remeasured composer height", |fixture| {
+        read_height(fixture).is_some_and(|height| height < error_height)
+    });
+}
+
+#[gpui::test]
 async fn composer_dismisses_completions_without_losing_input(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();

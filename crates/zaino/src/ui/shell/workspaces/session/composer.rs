@@ -535,7 +535,7 @@ impl ZainoShell {
             let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
                 return;
             };
-            let resize = !draft.suggestions.is_empty()
+            let resize = draft.has_completion_menu()
                 || draft.text.split('\n').take(5).count() != text.split('\n').take(5).count();
             draft.edit(text, caret, origin);
             (draft.fragment.clone(), resize)

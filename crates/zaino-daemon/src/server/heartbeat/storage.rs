@@ -130,3 +130,24 @@ pub(super) fn encode(registry: &Registry) -> serde_json::Result<Vec<u8>> {
     }
     serde_json::to_vec(&file)
 }
+
+pub(super) fn retry_after(error: &anyhow::Error) -> tokio::time::Instant {
+    tracing::warn!(%error,"Heartbeat update failed, retrying");
+    tokio::time::Instant::now() + std::time::Duration::from_secs(1)
+}
+
+impl Registry {
+    pub(super) async fn save(&self, path: std::path::PathBuf) -> anyhow::Result<()> {
+        let snapshot = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = encode(&snapshot)?;
+            crate::generate::atomic_write::write_bytes_atomic_nofollow(
+                &path,
+                &bytes,
+                zaino_harness::FilePermissions::UserOnly,
+            )
+        })
+        .await??;
+        Ok(())
+    }
+}

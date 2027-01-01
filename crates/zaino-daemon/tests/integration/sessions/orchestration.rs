@@ -2563,9 +2563,27 @@ async fn mcp_trigger_limits() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn wait_for_notification(
+    ws: &mut WsClient,
+    predicate: impl Fn(&Value) -> bool,
+) -> anyhow::Result<Value> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let msg = ws.next().await.context("ws disconnected")??;
+            if let Ok(text) = msg.to_text()
+                && let Ok(val) = serde_json::from_str::<Value>(text)
+                && predicate(&val)
+            {
+                return Ok::<_, anyhow::Error>(val);
+            }
+        }
+    })
+    .await?
+}
+
 #[tokio::test]
-async fn mcp_schedule_requires_fresh_approval() -> anyhow::Result<()> {
-    let (_clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+async fn mcp_schedule_stores_inactive_request_until_approved() -> anyhow::Result<()> {
+    let (clock, rx) = tokio::sync::watch::channel(1_800_000_000);
     let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
     std::fs::write(
         daemon.tmp.path().join(".zaino/lineups/team.toml"),
@@ -2573,36 +2591,52 @@ async fn mcp_schedule_requires_fresh_approval() -> anyhow::Result<()> {
     )?;
     let active = send_rpc(&mut ws, 5, "lineup.activate", Some(json!({"id":"team"}))).await?;
     assert_eq!(active["result"]["active_id"], "team");
-    for (decision, count) in [("deny", 0), ("allow", 1), ("deny", 1)] {
-        let args = json!({"role":"lead","prompt":"audit","trigger":{"cron":"* * * * *"}});
-        let respond = async {
-            let (event, _) =
-                wait_for_event(&mut ws, |e| e["event"]["kind"] == "permission_requested").await?;
-            assert!(
-                event["event"]["title"]
-                    .as_str()
-                    .context("title")?
-                    .contains("audit")
-            );
-            let reply = send_rpc(&mut ws,6,zaino_protocol::METHOD_SESSION_PERMISSION,Some(json!({
-                "session_id":parent["id"],"request_id":event["event"]["request_id"],"decision":decision
-            }))).await?;
-            anyhow::ensure!(reply["error"].is_null(), "{reply}");
-            Ok::<_, anyhow::Error>(())
-        };
-        let request = async {
-            if decision == "allow" {
-                let item = call(&server, "create_schedule", args).await?;
-                assert_eq!(item["config"]["workspace_id"], parent["workspace_id"]);
-            } else {
-                refused(&server, "create_schedule", args).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(respond, request)?;
-        let list = send_rpc(&mut ws, 7, "schedule.list", None).await?;
-        assert_eq!(list["result"].as_array().context("list")?.len(), count);
-    }
+
+    let args = json!({"role":"lead","prompt":"audit","trigger":{"cron":"* * * * *"}});
+    let created = call(&server, "create_schedule", args).await?;
+    assert_eq!(created["state"], "waiting_for_approval");
+    let request_id = created["id"].as_str().context("request id")?.to_owned();
+    let content_hash = created["content_hash"]
+        .as_str()
+        .context("content hash")?
+        .to_owned();
+
+    let notice = wait_for_notification(&mut ws, |v| {
+        v["method"] == zaino_protocol::NOTIFY_SESSION_ATTENTION
+            && v["params"]["session_id"] == parent["id"]
+            && v["params"]["kind"] == "needs_you"
+    })
+    .await?;
+    assert_eq!(notice["params"]["kind"], "needs_you");
+    let list = send_rpc(&mut ws, 7, "schedule.list", None).await?;
+    assert_eq!(list["result"].as_array().context("list")?.len(), 0);
+    let requests = send_rpc(&mut ws, 8, "schedule.request.list", None).await?;
+    assert_eq!(requests["result"].as_array().context("requests")?.len(), 1);
+    assert_eq!(requests["result"][0]["id"], request_id);
+    assert_eq!(requests["result"][0]["state"], "waiting_for_approval");
+
+    clock.send(1_800_000_120)?;
+    let list = send_rpc(&mut ws, 9, "schedule.list", None).await?;
+    assert_eq!(list["result"].as_array().context("list")?.len(), 0);
+
+    let approved = send_rpc(
+        &mut ws,
+        10,
+        "schedule.request.approve",
+        Some(json!({"id": request_id, "content_hash": content_hash})),
+    )
+    .await?;
+    anyhow::ensure!(approved["error"].is_null(), "{approved}");
+    assert_eq!(
+        approved["result"]["config"]["workspace_id"],
+        parent["workspace_id"]
+    );
+    assert_eq!(approved["result"]["config"]["prompt"], "audit");
+    let list = send_rpc(&mut ws, 11, "schedule.list", None).await?;
+    assert_eq!(list["result"].as_array().context("list")?.len(), 1);
+    let requests = send_rpc(&mut ws, 12, "schedule.request.list", None).await?;
+    assert_eq!(requests["result"].as_array().context("requests")?.len(), 0);
+
     daemon.handle.shutdown().await;
     Ok(())
 }
@@ -2645,12 +2679,22 @@ async fn unattended_tools_require_existing_approval() -> anyhow::Result<()> {
     clock.send(1_800_000_001)?;
     wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
     assert_eq!(call(&server, "run_check", json!({})).await?["exit_code"], 0);
+    let request = call(
+        &server,
+        "create_schedule",
+        json!({"role":"lead","prompt":"audit","trigger":{"cron":"* * * * *"}}),
+    )
+    .await?;
+    assert_eq!(request["state"], "waiting_for_approval");
+    let requests = send_rpc(&mut ws, 15, "schedule.request.list", None).await?;
+    assert_eq!(requests["result"].as_array().context("requests")?.len(), 1);
+    let schedules = send_rpc(&mut ws, 16, "schedule.list", None).await?;
+    assert_eq!(
+        schedules["result"].as_array().context("schedules")?.len(),
+        0
+    );
     std::fs::write(file, "[scripts]\ncheck='echo changed'\n")?;
     for (name, args) in [
-        (
-            "create_schedule",
-            json!({"role":"lead","prompt":"audit","trigger":{"cron":"* * * * *"}}),
-        ),
         ("run_check", json!({})),
         ("create_workspace", json!({"branch":"feature"})),
         ("archive_session", json!({"force":true})),
@@ -2671,6 +2715,259 @@ async fn unattended_tools_require_existing_approval() -> anyhow::Result<()> {
         history["result"][0]["reason"],
         "interactive_permission_required"
     );
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_schedule_request_denial_hash_and_restart() -> anyhow::Result<()> {
+    let (_clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, _parent, server) = lead_with_clock(&[], Some(rx)).await?;
+    std::fs::write(
+        daemon.tmp.path().join(".zaino/lineups/team.toml"),
+        "[roles.lead]\nharness='agy'\n",
+    )?;
+    let active = send_rpc(&mut ws, 5, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(active["result"]["active_id"], "team");
+
+    let denied_req = call(
+        &server,
+        "create_schedule",
+        json!({"role":"lead","prompt":"deny me","trigger":{"cron":"* * * * *"}}),
+    )
+    .await?;
+    let denied = send_rpc(
+        &mut ws,
+        6,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_DENY,
+        Some(json!({"id": denied_req["id"]})),
+    )
+    .await?;
+    anyhow::ensure!(denied["error"].is_null(), "{denied}");
+    let requests = send_rpc(
+        &mut ws,
+        7,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_LIST,
+        None,
+    )
+    .await?;
+    assert_eq!(requests["result"].as_array().context("requests")?.len(), 0);
+    let list = send_rpc(&mut ws, 8, zaino_protocol::METHOD_SCHEDULE_LIST, None).await?;
+    assert_eq!(list["result"].as_array().context("list")?.len(), 0);
+
+    let saved = call(
+        &server,
+        "create_schedule",
+        json!({"role":"lead","prompt":"keep waiting","trigger":{"cron":"* * * * *"}}),
+    )
+    .await?;
+    let request_id = saved["id"].as_str().context("id")?.to_owned();
+    let content_hash = saved["content_hash"].as_str().context("hash")?.to_owned();
+
+    drop(ws);
+    let daemon = daemon.restart().await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let list = send_rpc(&mut ws, 9, zaino_protocol::METHOD_SCHEDULE_LIST, None).await?;
+    assert_eq!(list["result"].as_array().context("list")?.len(), 0);
+    let requests = send_rpc(
+        &mut ws,
+        10,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_LIST,
+        None,
+    )
+    .await?;
+    assert_eq!(requests["result"].as_array().context("requests")?.len(), 1);
+    assert_eq!(requests["result"][0]["id"], request_id);
+
+    let mismatch = send_rpc(
+        &mut ws,
+        11,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_APPROVE,
+        Some(json!({"id": request_id, "content_hash": "wrong-hash"})),
+    )
+    .await?;
+    assert!(
+        mismatch["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("changed")
+    );
+    let requests = send_rpc(
+        &mut ws,
+        12,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_LIST,
+        None,
+    )
+    .await?;
+    assert_eq!(requests["result"].as_array().context("requests")?.len(), 1);
+
+    let approved = send_rpc(
+        &mut ws,
+        13,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_APPROVE,
+        Some(json!({"id": request_id, "content_hash": content_hash})),
+    )
+    .await?;
+    anyhow::ensure!(approved["error"].is_null(), "{approved}");
+    assert_eq!(approved["result"]["config"]["prompt"], "keep waiting");
+    let list = send_rpc(&mut ws, 14, zaino_protocol::METHOD_SCHEDULE_LIST, None).await?;
+    assert_eq!(list["result"].as_array().context("list")?.len(), 1);
+
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_schedule_request_enforces_waiting_and_active_caps() -> anyhow::Result<()> {
+    let (_clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
+    std::fs::write(
+        daemon.tmp.path().join(".zaino/lineups/team.toml"),
+        "[roles.lead]\nharness='agy'\n",
+    )?;
+    let active = send_rpc(&mut ws, 5, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(active["result"]["active_id"], "team");
+
+    let mut first = None;
+    for i in 0..10 {
+        let req = call(
+            &server,
+            "create_schedule",
+            json!({"role":"lead","prompt":format!("req {i}"),"trigger":{"cron":"* * * * *"}}),
+        )
+        .await?;
+        if i == 0 {
+            first = Some(req);
+        }
+    }
+    let overflow = refused(
+        &server,
+        "create_schedule",
+        json!({"role":"lead","prompt":"overflow","trigger":{"cron":"* * * * *"}}),
+    )
+    .await?;
+    assert!(overflow.contains("limit"), "{overflow}");
+
+    let mut active_ids = Vec::new();
+    for i in 0..10 {
+        let item = send_rpc(
+            &mut ws,
+            20 + i,
+            zaino_protocol::METHOD_SCHEDULE_CREATE,
+            Some(json!({
+                "workspace_id": parent["workspace_id"],
+                "role": "lead",
+                "prompt": format!("active {i}"),
+                "trigger": {"cron": "* * * * *"}
+            })),
+        )
+        .await?;
+        anyhow::ensure!(item["error"].is_null(), "{item}");
+        active_ids.push(item["result"]["id"].as_str().context("id")?.to_owned());
+    }
+
+    let first = first.context("first request")?;
+    let blocked = send_rpc(
+        &mut ws,
+        40,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_APPROVE,
+        Some(json!({"id": first["id"], "content_hash": first["content_hash"]})),
+    )
+    .await?;
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cap")
+    );
+    let requests = send_rpc(
+        &mut ws,
+        41,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_LIST,
+        None,
+    )
+    .await?;
+    assert_eq!(requests["result"].as_array().context("requests")?.len(), 10);
+
+    let removed = send_rpc(
+        &mut ws,
+        42,
+        zaino_protocol::METHOD_SCHEDULE_DELETE,
+        Some(json!({"id": active_ids[0]})),
+    )
+    .await?;
+    anyhow::ensure!(removed["error"].is_null(), "{removed}");
+
+    let approved = send_rpc(
+        &mut ws,
+        43,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_APPROVE,
+        Some(json!({"id": first["id"], "content_hash": first["content_hash"]})),
+    )
+    .await?;
+    anyhow::ensure!(approved["error"].is_null(), "{approved}");
+
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_schedule_restricts_workspace_mode_and_management_tools() -> anyhow::Result<()> {
+    let (_clock, rx) = tokio::sync::watch::channel(1_800_000_000);
+    let (daemon, mut ws, parent, server) = lead_with_clock(&[], Some(rx)).await?;
+
+    let list_reply: Value = serde_json::from_slice(
+        &post(&server, "tools/list", json!({}))
+            .await?
+            .bytes()
+            .await?,
+    )?;
+    let names: Vec<&str> = list_reply["result"]["tools"]
+        .as_array()
+        .context("tools")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"create_schedule"));
+    for name in &names {
+        assert!(
+            !name.contains("approve")
+                && !name.contains("resume")
+                && !name.contains("update_schedule"),
+            "unexpected MCP tool {name}"
+        );
+    }
+
+    assert!(
+        refused(
+            &server,
+            "create_schedule",
+            json!({"workspace_id": parent["workspace_id"], "role":"lead","prompt":"audit","trigger":{"cron":"* * * * *"}}),
+        )
+        .await?
+        .contains("implicit")
+    );
+    assert!(
+        refused(
+            &server,
+            "create_schedule",
+            json!({"role":"lead","prompt":"audit","trigger":{"cron":"* * * * *"},"mode":"ask"}),
+        )
+        .await?
+        .contains("mode")
+    );
+
+    let list = send_rpc(
+        &mut ws,
+        10,
+        zaino_protocol::METHOD_SCHEDULE_REQUEST_LIST,
+        None,
+    )
+    .await?;
+    assert_eq!(list["result"].as_array().context("requests")?.len(), 0);
+
     daemon.handle.shutdown().await;
     Ok(())
 }

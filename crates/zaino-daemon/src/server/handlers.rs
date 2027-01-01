@@ -186,6 +186,9 @@ pub(crate) async fn dispatch_request(
         | Method::ScheduleResume
         | Method::ScheduleDelete
         | Method::ScheduleHistory
+        | Method::ScheduleRequestList
+        | Method::ScheduleRequestApprove
+        | Method::ScheduleRequestDeny
         | Method::PrWatchList
         | Method::HeartbeatList
         | Method::PrWatchPause

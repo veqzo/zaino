@@ -146,7 +146,7 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
         Some("tools/list") => json!({"tools": [
             heartbeat_tool(state.paths.programs().triggers.self_runs()),
             tool("delete_heartbeat","Delete this Session's self-Heartbeat.",&["id"],&[]),
-            tool("create_schedule","Request one-time user approval for a Schedule in this Workspace.",&["role","prompt","trigger"],&["auto_archive"]),
+            tool("create_schedule","Store a Schedule request for this Workspace waiting for user approval. Returns immediately without running the Schedule.",&["role","prompt","trigger"],&["auto_archive"]),
             tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
             tool("get_session","Read Session state and last completed result.",&["session_id"],&[]),
             tool("send_prompt","Send another prompt to a child Session.",&["session_id","prompt"],&[]),
@@ -377,12 +377,11 @@ async fn check_tool_access(
 ) -> Result<(), String> {
     let args = &params["arguments"];
     if let Some(origin) = run
-        && (params["name"] == "create_schedule"
-            || (args["force"] == true
-                && matches!(
-                    params["name"].as_str(),
-                    Some("archive_workspace" | "archive_session")
-                )))
+        && args["force"] == true
+        && matches!(
+            params["name"].as_str(),
+            Some("archive_workspace" | "archive_session")
+        )
     {
         state.sessions.deny_tool(&caller.id, origin).await;
         return Err(UNATTENDED_DENIAL.into());
@@ -400,7 +399,6 @@ async fn trigger_tool(
     caller: &zaino_protocol::SessionDto,
     name: &str,
     args: &Value,
-    auth: &str,
 ) -> Result<Value, String> {
     if matches!(name, "create_heartbeat" | "create_schedule") && args.get("mode").is_some() {
         return Err("Only users can set the trigger mode".into());
@@ -419,22 +417,10 @@ async fn trigger_tool(
         }
         "delete_heartbeat" => state.heartbeats.delete_self(&caller.id, args).await,
         "create_schedule" => {
-            let approved = state
-                .heartbeats
-                .request_schedule(&state.sessions, caller, args.clone())
-                .await?;
-            state
-                .sessions
-                .caller(auth)
-                .await
-                .ok_or("Session is no longer live")?;
+            let repo = scoped_workspace(state, caller, &json!({})).await?.path;
             state
                 .heartbeats
-                .schedule(
-                    &state.sessions,
-                    Some(approved),
-                    Some(format!("mcp:{}", caller.id)),
-                )
+                .request_schedule(caller, args.clone(), repo)
                 .await
         }
         _ => return Err("Unknown trigger tool".into()),
@@ -465,7 +451,7 @@ async fn execute(
     check_tool_access(state, caller, params, run.as_ref()).await?;
     Ok(match params["name"].as_str() {
         Some(name @ ("create_heartbeat" | "delete_heartbeat" | "create_schedule")) => {
-            return trigger_tool(state, caller, name, args, auth).await;
+            return trigger_tool(state, caller, name, args).await;
         }
         Some("archive_workspace") => {
             let parsed = serde_json::from_value(args.clone())

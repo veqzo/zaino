@@ -1,6 +1,6 @@
 use crate::session::Run;
+use crate::session::SessionManager;
 use crate::usage::{UsageEvent, UsageManager};
-use crate::{generate::atomic_write::write_bytes_atomic_nofollow, session::SessionManager};
 mod clock;
 mod delivery;
 use delivery::{Delivery, deliver};
@@ -8,6 +8,7 @@ mod handle;
 mod notices;
 mod pr_watch;
 mod registry;
+mod requests;
 mod result_wakes;
 mod storage;
 mod usage;
@@ -18,7 +19,8 @@ use registry::load_registry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
+use storage::retry_after;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -160,6 +162,7 @@ enum Operation {
     DeleteSelf(String, String),
     Update(String, Target, Option<String>),
     Create(Target, Option<String>, Option<String>),
+    StoreScheduleRequest(ScheduleCreate, String, String),
     Request(Method, Option<Value>),
 }
 
@@ -200,6 +203,8 @@ struct Registry {
     exhausted: HashMap<String, Exhaustion>,
     last_id: u64,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    schedule_requests: Vec<zaino_protocol::ScheduleRequest>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -210,18 +215,6 @@ struct SelfBudget {
     #[serde(default, skip_serializing)]
     heartbeat_id: Option<String>,
     remaining: u32,
-}
-
-impl Registry {
-    async fn save(&self, path: PathBuf) -> anyhow::Result<()> {
-        let snapshot = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let bytes = storage::encode(&snapshot)?;
-            write_bytes_atomic_nofollow(&path, &bytes, zaino_harness::FilePermissions::UserOnly)
-        })
-        .await??;
-        Ok(())
-    }
 }
 
 type Completion = Result<(tokio::task::Id, Delivery), tokio::task::JoinError>;
@@ -279,6 +272,20 @@ impl<C: Clock> Engine<C> {
             running.values().map(|a| a.run.heartbeat.clone()).collect();
         let updating = matches!(operation, Operation::Update(..));
         let mut deleted: Option<String> = None;
+        let ctx = requests::CommandContext {
+            sessions: self.sessions.as_ref(),
+            notifications: self.notifications.as_ref(),
+            path: &self.path,
+            previous: &self.registry,
+            active_ids: &active_ids,
+        };
+        if let Some(res) = requests::handle_command(ctx, &mut updated, &operation, now).await {
+            let (reply, changed) = res?;
+            if changed {
+                self.publish(updated);
+            }
+            return Ok(reply);
+        }
         let reply = match operation {
             Operation::Archive(session) => {
                 if !updated.archive(&session, &active_ids) {
@@ -329,6 +336,7 @@ impl<C: Clock> Engine<C> {
             Operation::Create(config, target, created_by) => {
                 updated.create(config, target, created_by, now, &active_ids)?
             }
+            Operation::StoreScheduleRequest(..) => unreachable!(),
             Operation::Request(method, params) => {
                 let reply = updated.apply(method, params, now, &active_ids)?;
                 if method == Method::ScheduleResume
@@ -731,11 +739,6 @@ impl<C: Clock> Engine<C> {
     }
 }
 
-fn retry_after(error: &anyhow::Error) -> tokio::time::Instant {
-    tracing::warn!(%error,"Heartbeat update failed, retrying");
-    tokio::time::Instant::now() + Duration::from_secs(1)
-}
-
 pub(super) async fn start(
     clock: impl Clock,
     limits: crate::programs::TriggerLimits,
@@ -792,6 +795,7 @@ pub(super) async fn start(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
     use tokio::sync::watch;
     use tokio::time::timeout;
 

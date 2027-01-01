@@ -164,12 +164,14 @@ impl Handle {
 
     pub(in crate::server) async fn request_schedule(
         &self,
-        sessions: &Arc<SessionManager>,
         caller: &zaino_protocol::SessionDto,
         mut input: Value,
-    ) -> Result<Value, String> {
-        self.available().map_err(|e| e.message)?;
-        let fields = input.as_object_mut().ok_or("Expected Schedule arguments")?;
+        repo: String,
+    ) -> Reply {
+        self.available()?;
+        let fields = input
+            .as_object_mut()
+            .ok_or_else(|| Error::invalid_params("Expected Schedule arguments"))?;
         if fields
             .insert(
                 "workspace_id".into(),
@@ -177,18 +179,15 @@ impl Handle {
             )
             .is_some()
         {
-            return Err("Workspace is implicit".into());
+            return Err(Error::invalid_params("Workspace is implicit"));
         }
-        let config: ScheduleCreate =
-            serde_json::from_value(input).map_err(|_| "Invalid Schedule")?;
-        Target::Schedule(config.clone())
-            .validate()
-            .map_err(|e| e.message)?;
-        let proposed = serde_json::to_value(config).map_err(|_| "Invalid Schedule")?;
-        sessions
-            .approve_schedule(&caller.id, format!("Create Schedule? {proposed}"))
-            .await?;
-        Ok(proposed)
+        let config: ScheduleCreate = parse_required_params(Some(input))?;
+        self.send(Operation::StoreScheduleRequest(
+            config,
+            repo,
+            caller.id.clone(),
+        ))
+        .await
     }
 
     pub(in crate::server) async fn delete_self(&self, caller: &str, args: &Value) -> Reply {

@@ -75,14 +75,22 @@ impl TriggersPage {
     }
 
     /// Replaces the Daemon client, resets view state, and invalidates in-flight responses.
+    /// The loaded rows stay, so that a lost connection does not empty the page (§18.2).
     pub(crate) fn set_client(
         &mut self,
         client: Option<Arc<dyn DaemonClient>>,
+        daemon: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.client_generation = self.client_generation.wrapping_add(1);
+        let client_is_missing = client.is_none();
         self.client = client;
-        self.model = TriggersViewModel::new();
+        self.model = if client_is_missing {
+            let daemon = daemon.unwrap_or_else(|| "Daemon".to_owned());
+            std::mem::take(&mut self.model).disconnected(daemon)
+        } else {
+            TriggersViewModel::new()
+        };
         self.request_shown_at.clear();
         self.changed_request_notice = None;
         cx.emit(TriggersEvent::WaitingCountChanged);
@@ -104,9 +112,7 @@ impl TriggersPage {
             cx,
             future,
             move |page, result, cx| {
-                let loaded = result.is_ok();
-                page.model.apply_load_result(generation, result);
-                if loaded {
+                if page.model.apply_load_result(generation, result) {
                     for notice in page.announced.notices(&page.model, current_epoch_seconds()) {
                         cx.emit(TriggersEvent::Notify(notice));
                     }

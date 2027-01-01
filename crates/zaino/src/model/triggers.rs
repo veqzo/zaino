@@ -511,6 +511,20 @@ impl TriggersViewModel {
         }
     }
 
+    /// Drops the view state of the lost connection and keeps what the rows show.
+    pub(crate) fn disconnected(self, daemon: String) -> Self {
+        Self {
+            snapshot: self.snapshot,
+            session_titles: self.session_titles,
+            workspace_names: self.workspace_names,
+            histories: self.histories,
+            daemon_tag: self.daemon_tag,
+            disconnected_daemon: Some(daemon),
+            load_generation: self.load_generation,
+            ..Self::new()
+        }
+    }
+
     pub(crate) fn begin_load(&mut self) -> u64 {
         self.load_generation += 1;
         self.loading = true;
@@ -518,22 +532,25 @@ impl TriggersViewModel {
         self.load_generation
     }
 
+    /// Returns whether a new snapshot is on screen. A late or failed reply shows nothing new.
     pub(crate) fn apply_load_result(
         &mut self,
         generation: u64,
         result: Result<TriggersSnapshot, String>,
-    ) {
+    ) -> bool {
         if generation != self.load_generation {
-            return;
+            return false;
         }
         self.loading = false;
         match result {
             Ok(snapshot) => {
                 self.snapshot = snapshot;
                 self.load_error = None;
+                true
             }
             Err(error) => {
                 self.load_error = Some(error);
+                false
             }
         }
     }

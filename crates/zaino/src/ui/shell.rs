@@ -309,8 +309,9 @@ impl ZainoShell {
     fn set_client(&mut self, client: Option<Arc<dyn DaemonClient>>, cx: &mut Context<Self>) {
         self.packages
             .update(cx, |p, _| p.client.clone_from(&client));
+        let daemon = self.daemon_label.clone();
         self.triggers
-            .update(cx, |p, cx| p.set_client(client.clone(), cx));
+            .update(cx, |p, cx| p.set_client(client.clone(), daemon, cx));
         self.client = client;
         if self.notices.activation.is_some() {
             self.report_focus();
@@ -370,11 +371,10 @@ impl ZainoShell {
         } else if self.state.route == NavRoute::Workspace {
             self.state.navigate(NavRoute::default());
         }
-        match self.state.route {
-            NavRoute::SkillPackages => self.reload_skill_packages(cx),
-            NavRoute::Triggers => self.reload_triggers(cx),
-            _ => {}
+        if self.state.route == NavRoute::SkillPackages {
+            self.reload_skill_packages(cx);
         }
+        self.reload_triggers(cx);
         if self.state.route == NavRoute::Lineups || self.usage.observed.is_some() {
             self.update_lineups(None, cx);
         }
@@ -433,7 +433,7 @@ impl ZainoShell {
                                 shell.reset_session_streams();
                                 shell.watch_selected_session(cx);
                                 shell.load_usage(None, cx);
-                                shell.reload_triggers_if_shown(cx);
+                                shell.reload_triggers(cx);
                             });
                             if updated.is_err() {
                                 break;
@@ -1166,7 +1166,11 @@ impl ZainoShell {
         now: Instant,
     ) -> gpui::Div {
         let connection = (*self.connection).clone();
+        // Loaded trigger rows outlive the connection (`DESIGN.md` §18.2).
+        let keeps_triggers = self.state.route == NavRoute::Triggers
+            && !self.triggers.read(cx).model.is_empty();
         let content = match connection {
+            _ if keeps_triggers => cached_page(self.triggers.clone()),
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
                 .flex()

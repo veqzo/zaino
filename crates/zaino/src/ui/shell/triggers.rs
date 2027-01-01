@@ -49,12 +49,6 @@ impl ZainoShell {
         });
     }
 
-    pub(super) fn reload_triggers_if_shown(&mut self, cx: &mut gpui::Context<Self>) {
-        if self.state.route == crate::model::NavRoute::Triggers {
-            self.reload_triggers(cx);
-        }
-    }
-
     pub(super) fn open_trigger_dialog_for_session(
         &mut self,
         kind: crate::daemon_client::TriggerKind,
@@ -229,7 +223,7 @@ mod tests {
         );
     }
 
-    async fn open_triggers_shell(
+    async fn open_shell(
         app: &mut TestAppContext,
         mock: Arc<MockDaemonClient>,
     ) -> (gpui::WindowHandle<ZainoShell>, Arc<Runtime>) {
@@ -248,6 +242,14 @@ mod tests {
             };
             ZainoShell::new_with_client(shell_rt, fonts, mock, init, cx)
         });
+        (window, rt)
+    }
+
+    async fn open_triggers_shell(
+        app: &mut TestAppContext,
+        mock: Arc<MockDaemonClient>,
+    ) -> (gpui::WindowHandle<ZainoShell>, Arc<Runtime>) {
+        let (window, rt) = open_shell(app, mock).await;
         app.update(|cx| {
             window.update(cx, |shell, window, cx| {
                 shell.activate_sidebar(SidebarItem::Triggers, window, cx);
@@ -1385,8 +1387,8 @@ mod tests {
         window
             .update(app, |shell, _, cx| {
                 shell.triggers.update(cx, |page, cx| {
-                    page.set_client(None, cx);
-                    page.set_client(Some(mock.clone()), cx);
+                    page.set_client(None, None, cx);
+                    page.set_client(Some(mock.clone()), None, cx);
                     page.reload(cx);
                 });
             })
@@ -1432,5 +1434,38 @@ mod tests {
             content_hash: "h1".into(),
             state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
         }
+    }
+
+    #[gpui::test]
+    async fn triggers_load_on_connect_and_after_lost_notifications(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
+
+        mock.set_heartbeats(Vec::new());
+        for _ in 0..200 {
+            mock.emit_notification(crate::daemon_client::DaemonNotification::ListsChanged);
+        }
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.is_empty());
+    }
+
+    #[gpui::test]
+    async fn a_lost_connection_keeps_the_rows_and_names_the_daemon(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, |m| m.snapshot.heartbeats.len() == 1);
+
+        mock.set_offline(Some("down".into()));
+        mock.emit_notification(crate::daemon_client::DaemonNotification::ConnectionClosed {
+            reason: "down".into(),
+        });
+        wait_for(app, window, &rt, |m| m.disconnected_daemon.is_some());
+
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        assert!(view.debug_bounds("triggers-disconnected").is_some());
+        assert!(view.debug_bounds("trigger-card-1").is_some());
+        assert!(view.debug_bounds("trigger-menu-1").is_none());
     }
 }

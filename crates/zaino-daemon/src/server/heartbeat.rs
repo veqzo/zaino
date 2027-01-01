@@ -51,6 +51,8 @@ impl Target {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget_root: Option<String>,
     #[serde(default)]
     reset_target: Option<String>,
     #[serde(default)]
@@ -60,6 +62,11 @@ struct Entry {
 }
 
 impl Entry {
+    fn owned_by(&self, session: &str) -> bool {
+        self.budget_root.is_some()
+            && matches!(&self.item.config, Target::Session(c) if c.session_id == session)
+    }
+
     fn active(&self) -> bool {
         self.item.pause_reason.is_none() && self.item.runs < self.item.config.max_runs()
     }
@@ -111,7 +118,7 @@ struct Request {
     reply: oneshot::Sender<Reply>,
 }
 enum Operation {
-    CreateSelf(HeartbeatCreate, Option<String>),
+    CreateSelf(HeartbeatCreate, Option<String>, String),
     DeleteSelf(String, String),
     Create(Target, Option<String>),
     Request(Method, Option<Value>),
@@ -131,7 +138,9 @@ struct Registry {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SelfBudget {
-    heartbeat_id: String,
+    // Older registries kept ownership on the budget.
+    #[serde(default, skip_serializing)]
+    heartbeat_id: Option<String>,
     remaining: u32,
 }
 
@@ -289,6 +298,7 @@ impl Registry {
         };
         let result = encode(&item)?;
         self.entries.push(Entry {
+            budget_root: None,
             reset_target,
             paused_for: None,
             item,
@@ -432,12 +442,14 @@ impl<C: Clock> Engine<C> {
         let mut updated = self.registry.clone();
         let now = self.clock.now();
         let reply = match operation {
-            Operation::CreateSelf(config, target) => updated.create_self(config, target, now)?,
+            Operation::CreateSelf(config, target, root) => {
+                updated.create_self(config, root, target, now)?
+            }
             Operation::DeleteSelf(session, id) => {
-                if updated
-                    .budgets
-                    .get(&session)
-                    .is_none_or(|budget| budget.heartbeat_id != id)
+                if !updated
+                    .entries
+                    .iter()
+                    .any(|e| e.item.id == id && e.owned_by(&session))
                 {
                     return Err(Error::invalid_params("unknown self-Heartbeat"));
                 }
@@ -476,22 +488,39 @@ impl<C: Clock> Engine<C> {
         Ok(reply)
     }
 
-    async fn reserve(&mut self, index: usize, scheduled_at: i64, busy: bool) -> anyhow::Result<()> {
+    async fn reserve(
+        &mut self,
+        index: usize,
+        scheduled_at: i64,
+        busy: bool,
+    ) -> anyhow::Result<bool> {
         let mut updated = self.registry.clone();
         let entry = &mut updated.entries[index];
-        entry
-            .advance(self.clock.now().max(scheduled_at))
-            .map_err(|_| anyhow::anyhow!("invalid Heartbeat time"))?;
+        let budget = entry
+            .budget_root
+            .as_ref()
+            .and_then(|root| updated.budgets.get_mut(root));
+        let pause = if !busy
+            && entry.budget_root.is_some()
+            && budget.as_ref().is_none_or(|b| b.remaining == 0)
+        {
+            Some("self-Heartbeat budget exhausted")
+        } else if entry.advance(self.clock.now().max(scheduled_at)).is_err() {
+            Some("invalid Heartbeat time")
+        } else {
+            None
+        };
+        if let Some(reason) = pause {
+            entry.paused_for = None;
+            entry.item.pause_reason = Some(reason.into());
+            updated.save(self.path.clone()).await?;
+            self.registry = updated;
+            return Ok(false);
+        }
         if !busy {
             entry.item.runs += 1;
-            if let Target::Session(config) = &entry.item.config
-                && let Some(budget) = updated.budgets.get_mut(&config.session_id)
-                && budget.heartbeat_id == entry.item.id
-            {
-                budget.remaining = budget
-                    .remaining
-                    .checked_sub(1)
-                    .ok_or_else(|| anyhow::anyhow!("self-Heartbeat budget exhausted"))?;
+            if let Some(budget) = budget {
+                budget.remaining -= 1;
             }
         }
         entry.history.push(HeartbeatRun {
@@ -510,7 +539,7 @@ impl<C: Clock> Engine<C> {
         // Reserve the tick and its cap slot before crossing the ACP boundary.
         updated.save(self.path.clone()).await?;
         self.registry = updated;
-        Ok(())
+        Ok(!busy)
     }
 
     fn record_denial(&mut self, run: &Run, reason: DenialReason) -> bool {
@@ -551,7 +580,14 @@ impl<C: Clock> Engine<C> {
                 .iter_mut()
                 .find(|e| e.item.id == run.heartbeat)
         {
+            let reserved = entry.item.runs;
             entry.finish(run.scheduled_at, delivery);
+            if entry.item.runs < reserved
+                && let Some(root) = &entry.budget_root
+                && let Some(budget) = self.registry.budgets.get_mut(root)
+            {
+                budget.remaining += 1;
+            }
             if entry.item.config.schedule()
                 && self
                     .sessions
@@ -610,8 +646,7 @@ impl<C: Clock> Engine<C> {
             self.registry = updated;
             return Ok(());
         }
-        self.reserve(index, at, busy).await?;
-        if !busy {
+        if self.reserve(index, at, busy).await? {
             let item = &self.registry.entries[index].item;
             let run = Run {
                 heartbeat: item.id.clone(),
@@ -726,10 +761,13 @@ pub(super) async fn start(
     sessions: Arc<SessionManager>,
     shutdown: CancellationToken,
 ) -> anyhow::Result<(Handle, tokio::task::JoinHandle<()>)> {
-    let Ok(registry) = load_registry(&path, clock.now()).await else {
-        tracing::error!("Triggers disabled. Check heartbeats.json and restart the Daemon");
-        let (tx, _) = mpsc::channel(1);
-        return Ok((Handle(tx), tokio::spawn(async {})));
+    let registry = match load_registry(&path, clock.now()).await {
+        Ok(registry) => registry,
+        Err(error) => {
+            tracing::error!(%error, "Triggers disabled. Check heartbeats.json and restart the Daemon");
+            let (tx, _) = mpsc::channel(1);
+            return Ok((Handle(tx), tokio::spawn(async {})));
+        }
     };
     let (sender, denials) = mpsc::unbounded_channel();
     anyhow::ensure!(
@@ -796,6 +834,54 @@ mod tests {
                 registry,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn tree_budget_refunds_and_exhaustion_are_local() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cron = TimeTrigger::Cron("* * * * *".into());
+        let (_, mut engine) = engine(tmp.path().join("registry"), vec![cron.clone()]);
+        for session in ["root", "child"] {
+            let config = HeartbeatCreate {
+                session_id: session.into(),
+                prompt: "wake".into(),
+                trigger: cron.clone(),
+                max_runs: 1,
+            };
+            assert!(
+                engine
+                    .registry
+                    .create_self(config, "root".into(), None, 0)
+                    .is_ok()
+            );
+        }
+        let mut running = HashMap::new();
+        for (at, outcome) in [
+            (60, RunOutcome::Failed),
+            (120, RunOutcome::SkippedBusy),
+            (180, RunOutcome::Submitted),
+        ] {
+            assert!(engine.reserve(2, at, false).await?);
+            let id = tokio::spawn(async {}).id();
+            running.insert(
+                id,
+                Run {
+                    heartbeat: engine.registry.entries[2].item.id.clone(),
+                    scheduled_at: at,
+                },
+            );
+            assert!(engine.complete(&mut running, Ok((id, (outcome, None, None)))));
+            assert_eq!(
+                engine.registry.budgets["root"].remaining,
+                u32::from(!matches!(outcome, RunOutcome::Submitted))
+            );
+        }
+        engine.registry.save(engine.path.clone()).await?;
+        engine.registry = load_registry(&engine.path, 0).await?;
+        assert!(!engine.reserve(1, 240, false).await?);
+        assert!(engine.registry.entries[1].item.pause_reason.is_some());
+        assert!(engine.reserve(0, 240, false).await?);
+        Ok(())
     }
 
     #[tokio::test]

@@ -145,7 +145,7 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             json!({"tools": super::display::tool_definitions()})
         }
         Some("tools/list") => json!({"tools": [
-            tool("create_heartbeat","Wake this Session. The first max_runs sets a shared budget (default 10) across replacements.",&["prompt","trigger"],&["max_runs"]),
+            tool("create_heartbeat","Wake this Session. The first max_runs sets the Session tree budget (default 10) across replacements.",&["prompt","trigger"],&["max_runs"]),
             tool("delete_heartbeat","Delete this Session's self-Heartbeat.",&["id"],&[]),
             tool("create_schedule","Request one-time user approval for a Schedule in this Workspace.",&["role","prompt","trigger"],&["auto_archive"]),
             tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
@@ -392,7 +392,12 @@ async fn trigger_tool(
     auth: &str,
 ) -> Result<Value, String> {
     let result = match name {
-        "create_heartbeat" => state.heartbeats.create_self(caller, args.clone()).await,
+        "create_heartbeat" => {
+            state
+                .heartbeats
+                .create_self(&state.sessions, caller, args.clone())
+                .await
+        }
         "delete_heartbeat" => state.heartbeats.delete_self(&caller.id, args).await,
         "create_schedule" => {
             let approved = state

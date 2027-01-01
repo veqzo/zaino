@@ -17,6 +17,17 @@ pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::R
     let mut changed = false;
     let mut ids = std::collections::HashSet::new();
     for entry in &mut registry.entries {
+        if entry.budget_root.is_none()
+            && let Target::Session(config) = &entry.item.config
+            && registry
+                .budgets
+                .get(&config.session_id)
+                .and_then(|b| b.heartbeat_id.as_ref())
+                == Some(&entry.item.id)
+        {
+            entry.budget_root = Some(config.session_id.clone());
+            changed = true;
+        }
         entry
             .item
             .config
@@ -60,37 +71,38 @@ impl Registry {
     pub(super) fn create_self(
         &mut self,
         mut config: zaino_protocol::HeartbeatCreate,
+        root: String,
         target: Option<String>,
         now: i64,
     ) -> super::Reply {
         Target::Session(config.clone()).validate()?;
-        let session = config.session_id.clone();
-        let remaining = if let Some(budget) = self.budgets.get(&session) {
-            if self
-                .entries
-                .iter()
-                .any(|entry| entry.item.id == budget.heartbeat_id)
-            {
-                return Err(Error::invalid_params(
-                    "delete existing self-Heartbeat first",
-                ));
-            }
-            if budget.remaining == 0 {
-                return Err(Error::invalid_params("self-Heartbeat run cap reached"));
-            }
-            budget.remaining
-        } else {
-            config.max_runs
-        };
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.owned_by(&config.session_id))
+        {
+            return Err(Error::invalid_params(
+                "delete existing self-Heartbeat first",
+            ));
+        }
+        let remaining = self
+            .budgets
+            .get(&root)
+            .map_or(config.max_runs, |budget| budget.remaining);
+        if remaining == 0 {
+            return Err(Error::invalid_params("self-Heartbeat run cap reached"));
+        }
         config.max_runs = config.max_runs.min(remaining);
         let item = self.create(Target::Session(config), target, now)?;
-        self.budgets.insert(
-            session,
-            super::SelfBudget {
-                heartbeat_id: self.last_id.to_string(),
+        self.budgets
+            .entry(root.clone())
+            .or_insert(super::SelfBudget {
                 remaining,
-            },
-        );
+                heartbeat_id: None,
+            });
+        if let Some(entry) = self.entries.last_mut() {
+            entry.budget_root = Some(root);
+        }
         Ok(item)
     }
 }

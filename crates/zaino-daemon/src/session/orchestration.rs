@@ -91,6 +91,18 @@ fn last_result(events: &[SessionEventEnvelope]) -> Option<String> {
 }
 
 impl SessionManager {
+    pub(crate) async fn session_root(&self, id: &str) -> Option<String> {
+        let mut current = id.to_owned();
+        for _ in 0..=MAX_DEPTH {
+            let entry = self.lookup(&current).await.ok()?;
+            let Some(parent) = entry.record.lock().await.parent_id.clone() else {
+                return Some(current);
+            };
+            current = parent;
+        }
+        None
+    }
+
     pub(super) async fn session_tree(&self, session_id: &str) -> Vec<String> {
         let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
         let mut children = HashMap::<String, Vec<String>>::new();

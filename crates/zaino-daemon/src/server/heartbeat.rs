@@ -112,17 +112,17 @@ impl Entry {
         else {
             return;
         };
-        if let Some(state) = &mut self.watch
-            && matches!(outcome, RunOutcome::Submitted | RunOutcome::Refused)
-        {
-            state.pending.clear();
-        }
         run.schedule = schedule;
         if run.reason.is_some() {
             run.outcome = RunOutcome::Refused;
         } else {
             run.outcome = outcome;
             run.reason = reason;
+        }
+        if let Some(state) = &mut self.watch
+            && matches!(run.outcome, RunOutcome::Submitted | RunOutcome::Refused)
+        {
+            state.pending.clear();
         }
         let item = &mut self.item;
         if !matches!(run.outcome, RunOutcome::Submitted | RunOutcome::Refused) {
@@ -971,6 +971,53 @@ mod tests {
             cancelled.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorded_denial_clears_pr_watch_digest() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (_, mut engine) = engine(tmp.path().join("registry"), Vec::new());
+        assert!(
+            engine
+                .registry
+                .create(
+                    Target::Watch {
+                        config: zaino_protocol::PrWatchCreate {
+                            session_id: "s".into(),
+                            repo: "owner/repo".into(),
+                            number: 42,
+                            max_runs: 2,
+                        },
+                        prompt: String::new(),
+                    },
+                    None,
+                    0,
+                )
+                .is_ok()
+        );
+        let state = engine.registry.entries[0]
+            .watch
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing watch state"))?;
+        state.pending = "digest".into();
+        state.ready = true;
+        assert!(engine.reserve(0, 0, false).await?);
+        let run = Run {
+            heartbeat: engine.registry.entries[0].item.id.clone(),
+            scheduled_at: 0,
+        };
+        assert!(engine.record_denial(&run, DenialReason::InteractivePermissionRequired));
+        engine.registry.entries[0].finish(0, (RunOutcome::Failed, None, None));
+        let entry = &engine.registry.entries[0];
+        assert!(matches!(entry.history[0].outcome, RunOutcome::Refused));
+        assert_eq!(entry.item.runs, 1);
+        assert!(
+            entry
+                .watch
+                .as_ref()
+                .is_some_and(|watch| watch.pending.is_empty())
+        );
         Ok(())
     }
 }

@@ -157,6 +157,7 @@ impl Method {
             | Self::PrWatchResume
             | Self::HeartbeatResume
             | Self::ScheduleDelete
+            | Self::ScheduleRequestDeny
             | Self::PrWatchDelete
             | Self::HeartbeatDelete
             | Self::WorkspaceAdd
@@ -195,6 +196,7 @@ impl Method {
             | Self::SessionProgressRefresh
             | Self::LineupList
             | Self::ScheduleList
+            | Self::ScheduleRequestList
             | Self::PrWatchList
             | Self::HeartbeatList
             | Self::ScheduleHistory
@@ -204,6 +206,7 @@ impl Method {
             | Self::UsageRefresh
             | Self::RtkStatus => MethodRule::quick(self.as_str(), RepeatRule::Read),
             Self::ScheduleCreate
+            | Self::ScheduleRequestApprove
             | Self::PrWatchCreate
             | Self::HeartbeatCreate
             | Self::RelayManage

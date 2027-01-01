@@ -94,7 +94,7 @@ methods! {
     SchedulePause => METHOD_SCHEDULE_PAUSE,
     ScheduleResume => METHOD_SCHEDULE_RESUME,
     ScheduleDelete => METHOD_SCHEDULE_DELETE,
-    ScheduleHistory => METHOD_SCHEDULE_HISTORY,
+    ScheduleHistory => METHOD_SCHEDULE_HISTORY, ScheduleRequestList => METHOD_SCHEDULE_REQUEST_LIST, ScheduleRequestApprove => METHOD_SCHEDULE_REQUEST_APPROVE, ScheduleRequestDeny => METHOD_SCHEDULE_REQUEST_DENY,
     PrWatchCreate => METHOD_PR_WATCH_CREATE,
     PrWatchUpdate => METHOD_PR_WATCH_UPDATE,
     PrWatchList => METHOD_PR_WATCH_LIST,

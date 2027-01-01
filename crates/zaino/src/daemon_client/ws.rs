@@ -2,22 +2,23 @@
 
 mod connection;
 mod requests;
+mod ssh_probe;
 mod triggers;
+
+use self::ssh_probe::{StdoutPrefix, StdoutProbe, ssh_bridge_init_error, take_stdout_prefix};
 use super::cancel_frame;
 use connection::run_ws_loop;
+#[cfg(test)]
+use std::task::Poll;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-use tokio::io::AsyncReadExt as _;
 
 use super::ssh::SshProcess;
 use futures_util::{SinkExt, StreamExt};
@@ -74,7 +75,7 @@ use zaino_protocol::{
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
-use crate::stderr_tail::{MAX_STDOUT_PREFIX_BYTES, StderrTail, stdout_text_before_frame};
+use crate::stderr_tail::StderrTail;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a WebSocket write may block before the connection closes.
@@ -169,91 +170,6 @@ impl RemoteCleanup {
             }
         }
     }
-}
-
-fn ssh_bridge_init_error(
-    err: DaemonClientError,
-    stderr: &StderrTail,
-    stdout: Option<&str>,
-) -> DaemonClientError {
-    match err {
-        DaemonClientError::Timeout { .. } => DaemonClientError::Transport {
-            detail: ssh_bridge_error_detail(SSH_BRIDGE_HANDSHAKE_TIMEOUT, stderr, stdout),
-        },
-        DaemonClientError::Transport { .. } => DaemonClientError::Transport {
-            detail: ssh_bridge_error_detail(SSH_BRIDGE_INIT_FAILED, stderr, stdout),
-        },
-        other => other,
-    }
-}
-
-fn ssh_bridge_error_detail(base: &str, stderr: &StderrTail, stdout: Option<&str>) -> String {
-    let mut detail = base.to_owned();
-    if let Some(stdout) = stdout {
-        detail.push_str("\nThe remote shell wrote text to stdout before the Bridge started:\n");
-        detail.push_str(stdout);
-    }
-    let stderr = stderr.text();
-    if !stderr.is_empty() {
-        detail.push_str("\nSSH stderr:\n");
-        detail.push_str(&stderr);
-    }
-    detail
-}
-
-#[derive(Default)]
-struct StdoutProbe {
-    inner: Option<tokio::process::ChildStdout>,
-    prefix: Vec<u8>,
-}
-
-struct StdoutPrefix {
-    state: Arc<Mutex<StdoutProbe>>,
-}
-
-impl tokio::io::AsyncRead for StdoutPrefix {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let StdoutProbe { inner, prefix } = &mut *state;
-        let Some(inner) = inner.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        let filled = buf.filled().len();
-        let poll = Pin::new(inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &poll {
-            let room = MAX_STDOUT_PREFIX_BYTES.saturating_sub(prefix.len());
-            let new = &buf.filled()[filled..];
-            let take = room.min(new.len());
-            prefix.extend_from_slice(&new[..take]);
-        }
-        poll
-    }
-}
-
-async fn take_stdout_prefix(state: &Arc<Mutex<StdoutProbe>>) -> Option<String> {
-    let (inner, mut prefix) = {
-        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-        (state.inner.take(), std::mem::take(&mut state.prefix))
-    };
-    if let Some(mut inner) = inner {
-        let mut buffer = [0_u8; 1024];
-        while prefix.len() < MAX_STDOUT_PREFIX_BYTES {
-            match tokio::time::timeout(STDOUT_READ_TIMEOUT, inner.read(&mut buffer)).await {
-                Ok(Ok(0) | Err(_)) | Err(_) => break,
-                Ok(Ok(read)) => {
-                    let room = MAX_STDOUT_PREFIX_BYTES.saturating_sub(prefix.len());
-                    let take = room.min(read);
-                    prefix.extend_from_slice(&buffer[..take]);
-                }
-            }
-        }
-    }
-    stdout_text_before_frame(&prefix)
 }
 
 /// Live WebSocket JSON-RPC 2.0 client connected to `zaino-daemon serve`.

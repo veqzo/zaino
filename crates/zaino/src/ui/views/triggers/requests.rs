@@ -9,15 +9,63 @@ use gpui::{
 };
 use zaino_protocol::ScheduleRequest;
 
-use crate::model::triggers::{
-    TriggersViewModel, escape_hidden_chars, format_request_time,
-};
+use crate::model::triggers::{TriggersViewModel, escape_hidden_chars, format_request_time};
 use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::components::{Button, button};
 
 use super::{TriggersEvent, TriggersPage};
 
 pub(super) const APPROVE_GUARD: Duration = Duration::from_millis(500);
+
+pub(super) fn notify_new_pauses(
+    model: &crate::model::triggers::TriggersViewModel,
+    prev: &crate::model::triggers::TriggersSnapshot,
+    now_secs: i64,
+    cx: &mut Context<TriggersPage>,
+) {
+    for hb in &model.snapshot.heartbeats {
+        let was_paused = prev
+            .heartbeats
+            .iter()
+            .find(|p| p.id == hb.id)
+            .and_then(|p| p.pause_reason.as_deref());
+        if hb.pause_reason.as_deref() != was_paused
+            && let Some(reason) = &hb.pause_reason
+            && reason != "manual"
+        {
+            let st =
+                crate::model::triggers::heartbeat_state(hb, None, now_secs, &model.client_timezone);
+            let msg = if crate::model::triggers::format::is_usage_limit_pause(reason) {
+                format!("Heartbeat paused: {}", st.text)
+            } else {
+                format!("Heartbeat stopped: {}", st.text)
+            };
+            cx.emit(TriggersEvent::Notify(msg));
+        }
+    }
+    for watch in &model.snapshot.pr_watches {
+        let was_paused = prev
+            .pr_watches
+            .iter()
+            .find(|p| p.id == watch.id)
+            .and_then(|p| p.pause_reason.as_deref());
+        if watch.pause_reason.as_deref() != was_paused
+            && let Some(reason) = &watch.pause_reason
+            && reason != "manual"
+        {
+            let st = crate::model::triggers::pr_watch_state(
+                watch,
+                None,
+                now_secs,
+                &model.client_timezone,
+            );
+            cx.emit(TriggersEvent::Notify(format!(
+                "PR Watch stopped: {}",
+                st.text
+            )));
+        }
+    }
+}
 
 pub(super) fn render_waiting_section(
     model: &TriggersViewModel,
@@ -61,9 +109,9 @@ pub(super) fn render_waiting_section(
 
     for (index, req) in model.snapshot.schedule_requests.iter().enumerate() {
         let is_first = index == 0;
-        let guard_ready = shown_at
-            .get(&req.id)
-            .is_some_and(|(hash, seen)| hash == &req.content_hash && now.duration_since(*seen) >= APPROVE_GUARD);
+        let guard_ready = shown_at.get(&req.id).is_some_and(|(hash, seen)| {
+            hash == &req.content_hash && now.duration_since(*seen) >= APPROVE_GUARD
+        });
         let changed = changed_notice == Some(req.id.as_str());
         section = section.child(render_request_card(
             req,
@@ -195,7 +243,9 @@ fn render_request_card(
                     .debug_selector(|| "schedule-request-cap".into())
                     .text_size(unit(12.0))
                     .text_color(colors::WARNING.to_hsla())
-                    .child(format!("{cap} of {cap} Schedules are active. Pause one first.")),
+                    .child(format!(
+                        "{cap} of {cap} Schedules are active. Pause one first."
+                    )),
             )
         })
         .when_some(card_err, |el, msg| el.child(super::error_line(msg)))
@@ -245,7 +295,11 @@ fn render_request_card(
                                     cx,
                                 );
                             }))
-                            .child(if busy { "Working…" } else { "Approve" }),
+                            .child(if busy {
+                                "Working…"
+                            } else {
+                                "Approve"
+                            }),
                         ),
                 ),
         )

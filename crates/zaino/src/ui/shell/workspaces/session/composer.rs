@@ -471,11 +471,7 @@ impl ZainoShell {
             .map(|summary| {
                 crate::ui::trigger_pill::render_trigger_pill(&summary).on_click(cx.listener(
                     |shell, _, window, cx| {
-                        shell.activate_sidebar(
-                            crate::model::SidebarItem::Triggers,
-                            window,
-                            cx,
-                        );
+                        shell.activate_sidebar(crate::model::SidebarItem::Triggers, window, cx);
                     },
                 ))
             })

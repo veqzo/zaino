@@ -15,9 +15,34 @@ use crate::theme::{colors, unit};
 use crate::ui::components::{Button, button};
 use crate::ui::text_input::text_field;
 
-use super::{TriggersFocus, TriggersPage, error_line};
+use super::{TriggersPage, error_line};
 
 const DIALOG_WIDTH: f32 = 460.0;
+
+/// Focus handles for the create/edit trigger dialog.
+pub(crate) struct TriggersFocus {
+    pub(crate) mode: FocusHandle,
+    pub(crate) target_id: FocusHandle,
+    pub(crate) role: FocusHandle,
+    pub(crate) pr_number: FocusHandle,
+    pub(crate) prompt: FocusHandle,
+    pub(crate) rule_value: FocusHandle,
+    pub(crate) max_runs: FocusHandle,
+}
+
+impl TriggersFocus {
+    pub(super) fn new(cx: &mut Context<TriggersPage>) -> Self {
+        Self {
+            mode: cx.focus_handle().tab_stop(true),
+            target_id: cx.focus_handle().tab_stop(true),
+            role: cx.focus_handle().tab_stop(true),
+            pr_number: cx.focus_handle().tab_stop(true),
+            prompt: cx.focus_handle().tab_stop(true),
+            rule_value: cx.focus_handle().tab_stop(true),
+            max_runs: cx.focus_handle().tab_stop(true),
+        }
+    }
+}
 
 fn bound_field(
     label: &'static str,
@@ -142,10 +167,9 @@ pub(super) fn render_dialog(
                 cx,
                 |form, text| {
                     text.clone_into(&mut form.pr_input);
-                    if let Some((repo, num)) = crate::model::triggers::parse_pr_reference(
-                        text,
-                        form.repo.trim(),
-                    ) {
+                    if let Some((repo, num)) =
+                        crate::model::triggers::parse_pr_reference(text, form.repo.trim())
+                    {
                         form.repo = repo;
                         form.pr_number = num.to_string();
                     }
@@ -391,30 +415,38 @@ fn when_fields(
             TriggerRuleMode::At => ("Unix timestamp (seconds)", "1800000000"),
             TriggerRuleMode::OnUsageLimitReset => ("", ""),
         };
-        group = group.child(
-            div()
-                .font_family(fonts.mono.clone())
-                .child(bound_field(
-                    label,
-                    "trigger-input-rule",
-                    &form.rule_value,
-                    placeholder,
-                    &focus.rule_value,
-                    cx,
-                    |form, text| text.clone_into(&mut form.rule_value),
-                )),
-        );
+        group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
+            label,
+            "trigger-input-rule",
+            &form.rule_value,
+            placeholder,
+            &focus.rule_value,
+            cx,
+            |form, text| text.clone_into(&mut form.rule_value),
+        )));
 
         let preview = form
             .build_request()
             .ok()
             .and_then(|req| match req {
-                crate::model::triggers::CreateTriggerRequest::Heartbeat(h) => {
-                    Some(format_trigger_time(&h.trigger, Some(&form.timezone), &model.client_timezone, None).0)
-                }
-                crate::model::triggers::CreateTriggerRequest::Schedule(s) => {
-                    Some(format_trigger_time(&s.trigger, Some(&form.timezone), &model.client_timezone, None).0)
-                }
+                crate::model::triggers::CreateTriggerRequest::Heartbeat(h) => Some(
+                    format_trigger_time(
+                        &h.trigger,
+                        Some(&form.timezone),
+                        &model.client_timezone,
+                        None,
+                    )
+                    .0,
+                ),
+                crate::model::triggers::CreateTriggerRequest::Schedule(s) => Some(
+                    format_trigger_time(
+                        &s.trigger,
+                        Some(&form.timezone),
+                        &model.client_timezone,
+                        None,
+                    )
+                    .0,
+                ),
                 crate::model::triggers::CreateTriggerRequest::PrWatch(_) => None,
             })
             .unwrap_or_else(|| "—".to_owned());

@@ -535,6 +535,9 @@ impl ZainoShell {
                     shell.publish_sidebar_model(cx);
                     cx.notify();
                 }
+                triggers::TriggersEvent::Notify(message) => {
+                    (shell.notices.sink)(message.clone());
+                }
             },
         )
         .detach();

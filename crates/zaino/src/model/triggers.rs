@@ -182,7 +182,10 @@ impl CreateTriggerForm {
                 .unwrap_or_else(|| client_tz.to_owned()),
             zone_picker_open: false,
             more_options_open: false,
-            max_runs: item.config.max_runs.map_or_else(String::new, |n| n.to_string()),
+            max_runs: item
+                .config
+                .max_runs
+                .map_or_else(String::new, |n| n.to_string()),
             auto_archive: item.config.auto_archive,
             error: None,
             submitting: false,
@@ -671,9 +674,7 @@ mod tests {
             "Harness did not offer, accept or keep the required mode"
         );
         assert_eq!(
-            format::denial_reason_text(
-                zaino_protocol::DenialReason::InteractivePermissionRequired
-            ),
+            format::denial_reason_text(zaino_protocol::DenialReason::InteractivePermissionRequired),
             "Unattended turn denied interactive permission"
         );
     }

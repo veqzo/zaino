@@ -1,6 +1,8 @@
 //! Triggers page entity and rendering (`DESIGN.md` §18).
 
 mod create_form;
+mod details;
+mod header;
 mod requests;
 mod rows;
 
@@ -9,9 +11,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use create_form::TriggersFocus;
 use gpui::{
-    Context, Div, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
+    Context, Div, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -23,7 +26,6 @@ use crate::model::triggers::{
     TriggersViewModel,
 };
 use crate::theme::{colors, unit};
-use crate::ui::components::{Button, button};
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 
@@ -32,31 +34,7 @@ pub(crate) enum TriggersEvent {
     Toast { text: String, is_error: bool },
     OpenSession(String),
     WaitingCountChanged,
-}
-
-/// Focus handles for the create/edit trigger dialog.
-pub(crate) struct TriggersFocus {
-    pub(crate) mode: FocusHandle,
-    pub(crate) target_id: FocusHandle,
-    pub(crate) role: FocusHandle,
-    pub(crate) pr_number: FocusHandle,
-    pub(crate) prompt: FocusHandle,
-    pub(crate) rule_value: FocusHandle,
-    pub(crate) max_runs: FocusHandle,
-}
-
-impl TriggersFocus {
-    fn new(cx: &mut Context<TriggersPage>) -> Self {
-        Self {
-            mode: cx.focus_handle().tab_stop(true),
-            target_id: cx.focus_handle().tab_stop(true),
-            role: cx.focus_handle().tab_stop(true),
-            pr_number: cx.focus_handle().tab_stop(true),
-            prompt: cx.focus_handle().tab_stop(true),
-            rule_value: cx.focus_handle().tab_stop(true),
-            max_runs: cx.focus_handle().tab_stop(true),
-        }
-    }
+    Notify(String),
 }
 
 /// Cached GPUI view for Heartbeats, Schedules, and PR Watches (§18).
@@ -117,7 +95,9 @@ impl TriggersPage {
             cx,
             future,
             move |page, result, cx| {
+                let prev = page.model.snapshot.clone();
                 page.model.apply_load_result(generation, result);
+                requests::notify_new_pauses(&page.model, &prev, current_epoch_seconds(), cx);
                 page.sync_request_timers(cx);
                 cx.emit(TriggersEvent::WaitingCountChanged);
             },
@@ -143,6 +123,9 @@ impl TriggersPage {
         let mut needs_timer = false;
         for req in &self.model.snapshot.schedule_requests {
             let entry = self.request_shown_at.get(&req.id);
+            if entry.is_none() {
+                cx.emit(TriggersEvent::Notify("Schedule needs approval".to_owned()));
+            }
             if entry.is_none_or(|(hash, _)| hash != &req.content_hash) {
                 self.request_shown_at
                     .insert(req.id.clone(), (req.content_hash.clone(), now));
@@ -657,7 +640,7 @@ impl Render for TriggersPage {
         let now_secs = current_epoch_seconds();
         let connected = self.client.is_some() && self.model.disconnected_daemon.is_none();
         let has_requests = !self.model.snapshot.schedule_requests.is_empty();
-        let header = render_header(
+        let header = header::render_header(
             !has_requests && self.model.create_form.is_none(),
             self.model.new_menu_open,
             connected,
@@ -701,29 +684,7 @@ impl Render for TriggersPage {
         }
 
         if self.model.is_empty() && self.model.load_error.is_none() {
-            column = column.child(
-                div()
-                    .debug_selector(|| "triggers-empty".into())
-                    .py(unit(64.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(unit(6.0))
-                    .child(
-                        div()
-                            .text_size(unit(14.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(colors::TEXT.to_hsla())
-                            .child("No triggers yet."),
-                    )
-                    .child(
-                        div()
-                            .text_size(unit(12.0))
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .child("Wake a Session later, run a job on a schedule, or follow a pull request."),
-                    ),
-            );
+            column = column.child(header::render_empty_state());
         } else {
             let hb = rows::collect_heartbeat_items(&self.model, now_secs);
             let sc = rows::collect_schedule_items(&self.model, now_secs);
@@ -822,93 +783,4 @@ pub(super) fn error_line(text: String) -> Div {
         .text_size(unit(12.0))
         .text_color(colors::DANGER.to_hsla())
         .child(text)
-}
-
-fn render_header(
-    primary: bool,
-    menu_open: bool,
-    connected: bool,
-    window: &mut Window,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    let mut new_container = div().relative().child(
-        button(
-            ("triggers-new", 0usize),
-            if primary {
-                Button::Primary
-            } else {
-                Button::Bordered
-            },
-            connected,
-            window,
-            cx,
-        )
-        .debug_selector(|| "triggers-new".into())
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.toggle_new_menu(cx);
-            cx.stop_propagation();
-        }))
-        .child("New trigger"),
-    );
-
-    if menu_open {
-        let menu = div()
-            .debug_selector(|| "triggers-new-menu".into())
-            .w(unit(170.0))
-            .p(unit(5.0))
-            .rounded(unit(12.0))
-            .bg(colors::BG_POPOVER.to_hsla())
-            .border_1()
-            .border_color(colors::BORDER_POPOVER.to_hsla())
-            .flex()
-            .flex_col()
-            .children(
-                [
-                    TriggerKind::Heartbeat,
-                    TriggerKind::Schedule,
-                    TriggerKind::PrWatch,
-                ]
-                .into_iter()
-                .map(|kind| {
-                    div()
-                        .id(gpui::SharedString::from(format!("triggers-new-{kind:?}")))
-                        .debug_selector(move || format!("trigger-create-kind-{kind:?}").to_lowercase())
-                        .h(unit(30.0))
-                        .px(unit(10.0))
-                        .rounded(unit(8.0))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .text_size(unit(12.5))
-                        .text_color(colors::TEXT_BODY.to_hsla())
-                        .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_create(kind, window, cx);
-                            cx.stop_propagation();
-                        }))
-                        .child(kind.label())
-                }),
-            );
-        new_container = new_container.child(crate::ui::layers::Layer::Popover.raise(
-            div()
-                .absolute()
-                .top(unit(36.0))
-                .right(unit(0.0))
-                .child(menu),
-        ));
-    }
-
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .debug_selector(|| "triggers-title".into())
-                .text_size(unit(22.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(colors::TEXT.to_hsla())
-                .child("Triggers"),
-        )
-        .child(new_container)
 }

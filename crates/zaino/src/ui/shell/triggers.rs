@@ -485,26 +485,37 @@ mod tests {
     async fn time_trigger_uses_the_zone_in_the_dialog(app: &mut TestAppContext) {
         let (window, rt) = open_triggers_shell(app, Arc::new(MockDaemonClient::new())).await;
         wait_for(app, window, &rt, |m| !m.loading);
-        window.update(app, |shell, window, cx| {
-            shell.triggers.update(cx, |page, cx| {
-                page.open_create(TriggerKind::Heartbeat, window, cx);
-                let form = page.model.create_form.as_mut().expect("dialog");
-                form.target_id = "sess-1".into();
-                form.prompt = "Check CI".into();
-            });
-        }).expect("open dialog");
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_create(TriggerKind::Heartbeat, window, cx);
+                    let form = page.model.create_form.as_mut().expect("dialog");
+                    form.target_id = "sess-1".into();
+                    form.prompt = "Check CI".into();
+                });
+            })
+            .expect("open dialog");
         app.run_until_parked_with_frame();
         let mut view = VisualTestContext::from_window(window.into(), app);
         assert!(view.debug_bounds("trigger-zone").is_some());
         drop(view);
-        window.update(app, |shell, _, cx| {
-            shell.triggers.update(cx, |page, cx| page.submit_create(cx));
-        }).expect("create");
+        window
+            .update(app, |shell, _, cx| {
+                shell.triggers.update(cx, |page, cx| page.submit_create(cx));
+            })
+            .expect("create");
         wait_for(app, window, &rt, |m| !m.snapshot.heartbeats.is_empty());
-        window.update(app, |shell, _, cx| {
-            let config = &shell.triggers.read(cx).model.snapshot.heartbeats[0].config;
-            assert!(config.timezone.as_ref().is_some_and(|zone| !zone.is_empty()));
-        }).expect("saved zone");
+        window
+            .update(app, |shell, _, cx| {
+                let config = &shell.triggers.read(cx).model.snapshot.heartbeats[0].config;
+                assert!(
+                    config
+                        .timezone
+                        .as_ref()
+                        .is_some_and(|zone| !zone.is_empty())
+                );
+            })
+            .expect("saved zone");
     }
 
     #[gpui::test]
@@ -619,7 +630,9 @@ mod tests {
             state: zaino_protocol::SCHEDULE_REQUEST_WAITING.into(),
         }]);
         let (window, rt) = open_triggers_shell(app, mock.clone()).await;
-        wait_for(app, window, &rt, |m| m.snapshot.schedule_requests.len() == 1);
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedule_requests.len() == 1
+        });
         let mut view = VisualTestContext::from_window(window.into(), app);
         assert!(view.debug_bounds("triggers-waiting-section").is_some());
         assert!(view.debug_bounds("schedule-request-card-req-1").is_some());

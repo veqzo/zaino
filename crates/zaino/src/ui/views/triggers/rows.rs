@@ -10,17 +10,15 @@ use zaino_protocol::{Heartbeat, PrWatch, Schedule};
 use crate::assets::FontFamilies;
 use crate::daemon_client::{TriggerAction, TriggerKind};
 use crate::model::triggers::{
-    RunTone, TriggerDot, TriggerKey, TriggerSortBucket, TriggerStateView, TriggersViewModel,
-    format_run, format_trigger_time, heartbeat_state, pr_watch_state, pr_watch_time_text,
-    schedule_state, trigger_time_tooltip,
+    TriggerDot, TriggerKey, TriggerSortBucket, TriggerStateView, TriggersViewModel,
+    format_trigger_time, heartbeat_state, pr_watch_state, pr_watch_time_text, schedule_state,
+    trigger_time_tooltip,
 };
 use crate::theme::{colors, tabular_figures, unit};
 use crate::ui::components::{Button, button};
 
-use super::{TriggersEvent, TriggersPage, error_line};
-
-const INITIAL_RUNS_LIMIT: usize = 10;
-const PROMPT_PREVIEW_LINES: usize = 6;
+use super::details::render_details;
+use super::{TriggersEvent, TriggersPage};
 
 pub(super) struct RowItem<'a> {
     pub(super) key: TriggerKey,
@@ -137,7 +135,12 @@ fn heartbeat_row_item<'a>(
         item.config.timezone.as_deref(),
         &model.client_timezone,
     );
-    let state = heartbeat_state(item, model.latest_run(&key), now_secs, &model.client_timezone);
+    let state = heartbeat_state(
+        item,
+        model.latest_run(&key),
+        now_secs,
+        &model.client_timezone,
+    );
     RowItem {
         key,
         name: name.to_owned(),
@@ -175,7 +178,12 @@ fn schedule_row_item<'a>(
         item.config.timezone.as_deref(),
         &model.client_timezone,
     );
-    let state = schedule_state(item, model.latest_run(&key), now_secs, &model.client_timezone);
+    let state = schedule_state(
+        item,
+        model.latest_run(&key),
+        now_secs,
+        &model.client_timezone,
+    );
     let runs_summary = match item.config.max_runs {
         Some(max) => format!("{} of {max} runs", item.runs),
         None => format!("{} runs", item.runs),
@@ -209,7 +217,12 @@ fn pr_watch_row_item<'a>(
         _ => format!("{}#{}", item.config.repo, item.config.number),
     };
     let (sess_title, found) = model.session_title(&item.config.session_id);
-    let state = pr_watch_state(item, model.latest_run(&key), now_secs, &model.client_timezone);
+    let state = pr_watch_state(
+        item,
+        model.latest_run(&key),
+        now_secs,
+        &model.client_timezone,
+    );
     RowItem {
         key,
         name,
@@ -241,32 +254,28 @@ pub(super) fn render_section(
         return None;
     }
     let count = items.len();
-    let mut section = div()
-        .flex()
-        .flex_col()
-        .gap(unit(4.0))
-        .child(
-            div()
-                .pt(unit(6.0))
-                .pb(unit(2.0))
-                .flex()
-                .items_center()
-                .gap(unit(8.0))
-                .child(
-                    div()
-                        .text_size(unit(10.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child(kind.heading().to_uppercase()),
-                )
-                .child(
-                    div()
-                        .text_size(unit(10.5))
-                        .font_features(tabular_figures())
-                        .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child(count.to_string()),
-                ),
-        );
+    let mut section = div().flex().flex_col().gap(unit(4.0)).child(
+        div()
+            .pt(unit(6.0))
+            .pb(unit(2.0))
+            .flex()
+            .items_center()
+            .gap(unit(8.0))
+            .child(
+                div()
+                    .text_size(unit(10.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .child(kind.heading().to_uppercase()),
+            )
+            .child(
+                div()
+                    .text_size(unit(10.5))
+                    .font_features(tabular_figures())
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .child(count.to_string()),
+            ),
+    );
     for item in items {
         section = section.child(render_row(&item, model, fonts, connected, window, cx));
     }
@@ -329,7 +338,10 @@ fn render_row(
     let _ = &item.time_tooltip;
 
     let mut row = div()
-        .id(SharedString::from(format!("trigger-row-{:?}-{}", key.kind, key.id)))
+        .id(SharedString::from(format!(
+            "trigger-row-{:?}-{}",
+            key.kind, key.id
+        )))
         .debug_selector(move || format!("trigger-card-{selector_id}"))
         .relative()
         .h(unit(44.0))
@@ -425,7 +437,10 @@ fn render_row(
         let menu_sel = key.id.clone();
         row = row.child(
             div()
-                .id(SharedString::from(format!("trigger-menu-btn-{:?}-{}", key.kind, key.id)))
+                .id(SharedString::from(format!(
+                    "trigger-menu-btn-{:?}-{}",
+                    key.kind, key.id
+                )))
                 .debug_selector(move || format!("trigger-menu-{menu_sel}"))
                 .w(unit(28.0))
                 .h(unit(28.0))
@@ -435,7 +450,10 @@ fn render_row(
                 .justify_center()
                 .text_size(unit(14.0))
                 .text_color(colors::TEXT_3.to_hsla())
-                .hover(|s| s.bg(colors::BG_SELECTED.to_hsla()).text_color(colors::TEXT.to_hsla()))
+                .hover(|s| {
+                    s.bg(colors::BG_SELECTED.to_hsla())
+                        .text_color(colors::TEXT.to_hsla())
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_row_menu(menu_key.clone(), cx);
                     cx.stop_propagation();
@@ -449,7 +467,12 @@ fn render_row(
         wrapper = wrapper.child(render_row_menu(item, cx));
     }
     if let Some(err) = row_err {
-        wrapper = wrapper.child(div().pl(unit(26.0)).pt(unit(2.0)).child(error_line(err)));
+        wrapper = wrapper.child(
+            div()
+                .pl(unit(26.0))
+                .pt(unit(2.0))
+                .child(super::error_line(err)),
+        );
     }
     if expanded {
         wrapper = wrapper.child(render_details(item, model, fonts, window, cx));
@@ -526,7 +549,9 @@ fn render_inline_delete(
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("trigger-confirm-delete-{kind:?}-{id}")))
+                        .id(SharedString::from(format!(
+                            "trigger-confirm-delete-{kind:?}-{id}"
+                        )))
                         .debug_selector(move || format!("trigger-confirm-delete-{confirm_sel}"))
                         .px(unit(10.0))
                         .h(unit(28.0))
@@ -540,12 +565,7 @@ fn render_inline_delete(
                             el.cursor_pointer()
                                 .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.run_action(
-                                        kind,
-                                        id.clone(),
-                                        TriggerAction::Delete,
-                                        cx,
-                                    );
+                                    this.run_action(kind, id.clone(), TriggerAction::Delete, cx);
                                 }))
                         })
                         .child("Delete"),
@@ -614,7 +634,12 @@ fn render_row_menu(item: &RowItem<'_>, cx: &mut Context<TriggersPage>) -> gpui::
     }
 
     menu = menu
-        .child(div().my(unit(4.0)).h(unit(1.0)).bg(colors::BG_SEGMENT.to_hsla()))
+        .child(
+            div()
+                .my(unit(4.0))
+                .h(unit(1.0))
+                .bg(colors::BG_SEGMENT.to_hsla()),
+        )
         .child(menu_item(
             "row-menu-delete",
             "Delete…",
@@ -665,216 +690,4 @@ fn menu_item(
         .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
         .on_click(on_click)
         .child(label)
-}
-
-fn render_details(
-    item: &RowItem<'_>,
-    model: &TriggersViewModel,
-    fonts: &FontFamilies,
-    _window: &mut Window,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    let key = item.key.clone();
-    let selector_id = key.id.clone();
-    let mut details = div()
-        .debug_selector(move || format!("trigger-history-box-{selector_id}"))
-        .ml(unit(18.0))
-        .pl(unit(12.0))
-        .py(unit(8.0))
-        .mb(unit(6.0))
-        .border_l_1()
-        .border_color(colors::TREE_LINE.to_hsla())
-        .flex()
-        .flex_col()
-        .gap(unit(8.0));
-
-    // 1. Full error reason & recovery step
-    if let Some(reason) = &item.state.full_reason {
-        let mut err_box = div()
-            .flex()
-            .flex_col()
-            .gap(unit(2.0))
-            .child(
-                div()
-                    .text_size(unit(12.0))
-                    .text_color(colors::DANGER.to_hsla())
-                    .child(reason.clone()),
-            );
-        if let Some(recovery) = item.state.recovery {
-            err_box = err_box.child(
-                div()
-                    .text_size(unit(11.5))
-                    .text_color(colors::TEXT_3.to_hsla())
-                    .child(recovery),
-            );
-        }
-        details = details.child(err_box);
-    }
-
-    // 2. Full prompt (at most 6 lines then "Show all")
-    if let Some(prompt) = item.prompt {
-        let lines: Vec<&str> = prompt.lines().collect();
-        let show_all = model.prompt_expanded.contains(&key);
-        let truncated = !show_all && lines.len() > PROMPT_PREVIEW_LINES;
-        let shown_text = if truncated {
-            lines[..PROMPT_PREVIEW_LINES].join("\n")
-        } else {
-            prompt.to_owned()
-        };
-        let mut prompt_col = div()
-            .flex()
-            .flex_col()
-            .gap(unit(2.0))
-            .child(
-                div()
-                    .text_size(unit(12.0))
-                    .text_color(colors::TEXT_2.to_hsla())
-                    .child(shown_text),
-            );
-        if truncated {
-            let prompt_key = key.clone();
-            prompt_col = prompt_col.child(
-                div()
-                    .id(SharedString::from(format!("trigger-prompt-all-{}", key.id)))
-                    .cursor_pointer()
-                    .text_size(unit(11.5))
-                    .text_color(colors::ACCENT_TEXT.to_hsla())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model.prompt_expanded.insert(prompt_key.clone());
-                        cx.notify();
-                    }))
-                    .child("Show all"),
-            );
-        }
-        details = details.child(prompt_col);
-    }
-
-    // 3. One muted line: mode, runs, created by
-    let mode_text = item.mode.unwrap_or("Ask mode");
-    let mut meta_parts = vec![mode_text.to_owned(), item.runs_summary.clone()];
-    if let Some(creator) = item.created_by {
-        let (title, found) = model.session_title(creator);
-        if found {
-            meta_parts.push(format!("Created by {title}"));
-        }
-    }
-    details = details.child(
-        div()
-            .text_size(unit(11.5))
-            .font_features(tabular_figures())
-            .text_color(colors::TEXT_MUTED.to_hsla())
-            .child(meta_parts.join(" · ")),
-    );
-
-    // 4. Runs, newest first
-    if model.history_loading.as_ref() == Some(&key) {
-        return details.child(
-            div()
-                .text_size(unit(11.5))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child("Loading runs…"),
-        );
-    }
-    if let Some((err_key, message)) = &model.history_error
-        && err_key == &key
-    {
-        return details.child(error_line(format!("Could not load runs: {message}")));
-    }
-    let Some(runs) = model.histories.get(&key).filter(|r| !r.is_empty()) else {
-        return details.child(
-            div()
-                .text_size(unit(11.5))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child("No runs yet."),
-        );
-    };
-
-    let show_all_runs = model.history_expanded_all.contains(&key);
-    let total = runs.len();
-    let limit = if show_all_runs {
-        total
-    } else {
-        INITIAL_RUNS_LIMIT.min(total)
-    };
-    let mut runs_col = div().flex().flex_col().gap(unit(2.0));
-    for (idx, run) in runs.iter().rev().take(limit).enumerate() {
-        let view = format_run(
-            run,
-            &model.client_timezone,
-            item.session_id.map(str::to_owned),
-        );
-        let clickable_session = view
-            .session_id
-            .filter(|sid| model.session_titles.contains_key(sid));
-        let label_color = match view.tone {
-            RunTone::Normal => colors::TEXT_2,
-            RunTone::Muted => colors::TEXT_MUTED,
-            RunTone::Danger => colors::DANGER,
-        };
-        let mut run_row = div()
-            .id(SharedString::from(format!("trigger-run-{}-{idx}", key.id)))
-            .h(unit(28.0))
-            .px(unit(6.0))
-            .rounded(unit(6.0))
-            .flex()
-            .items_center()
-            .gap(unit(10.0))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(fonts.mono.clone())
-                    .font_features(tabular_figures())
-                    .text_size(unit(11.0))
-                    .text_color(colors::TEXT_MUTED.to_hsla())
-                    .child(view.time_text),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(unit(12.0))
-                    .text_color(label_color.to_hsla())
-                    .child(view.label),
-            )
-            .when_some(view.reason, |el, reason| {
-                el.child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(unit(12.0))
-                        .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child(reason),
-                )
-            });
-        if let Some(sid) = clickable_session {
-            let sid_sel = idx;
-            let key_id = key.id.clone();
-            run_row = run_row
-                .debug_selector(move || format!("trigger-run-open-{key_id}-{sid_sel}"))
-                .cursor_pointer()
-                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(TriggersEvent::OpenSession(sid.clone()));
-                }));
-        }
-        runs_col = runs_col.child(run_row);
-    }
-    if total > limit {
-        let more_key = key.clone();
-        runs_col = runs_col.child(
-            div()
-                .id(SharedString::from(format!("trigger-runs-more-{}", key.id)))
-                .cursor_pointer()
-                .px(unit(6.0))
-                .py(unit(4.0))
-                .text_size(unit(11.5))
-                .text_color(colors::ACCENT_TEXT.to_hsla())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.model.history_expanded_all.insert(more_key.clone());
-                    cx.notify();
-                }))
-                .child(format!("Show more ({})", total - limit)),
-        );
-    }
-    details.child(runs_col)
 }

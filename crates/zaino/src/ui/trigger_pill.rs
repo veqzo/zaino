@@ -124,7 +124,9 @@ pub(crate) fn render_trigger_pill(summary: &TriggerPillSummary) -> Stateful<Div>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zaino_protocol::{Heartbeat, HeartbeatCreate, PrState, PrWatch, PrWatchCreate, TimeTrigger};
+    use zaino_protocol::{
+        Heartbeat, HeartbeatCreate, PrState, PrWatch, PrWatchCreate, TimeTrigger,
+    };
 
     #[test]
     fn summarizes_active_triggers_and_ignores_complete() {

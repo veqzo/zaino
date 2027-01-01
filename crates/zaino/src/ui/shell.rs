@@ -659,7 +659,13 @@ impl ZainoShell {
                     .read(cx)
                     .waiting_on_other_daemons(cx.entity_id(), cx)
             });
-        let triggers_waiting = self.triggers.read(cx).model.snapshot.schedule_requests.len();
+        let triggers_waiting = self
+            .triggers
+            .read(cx)
+            .model
+            .snapshot
+            .schedule_requests
+            .len();
         let triggers_hint = (triggers_waiting > 0).then(|| triggers_waiting.to_string());
         let model = SidebarModel {
             route: self.state.route,

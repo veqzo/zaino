@@ -543,10 +543,9 @@ fn compute_state_view(
     if let Some(run) = latest_run {
         match run.outcome {
             RunOutcome::Failed | RunOutcome::Missing => {
-                let full_reason = run
-                    .failure_reason
-                    .clone()
-                    .or_else(|| (run.outcome == RunOutcome::Missing).then(|| "Session not found.".to_owned()));
+                let full_reason = run.failure_reason.clone().or_else(|| {
+                    (run.outcome == RunOutcome::Missing).then(|| "Session not found.".to_owned())
+                });
                 return TriggerStateView {
                     dot: TriggerDot::Danger,
                     text: "Failed".to_owned(),
@@ -602,7 +601,11 @@ fn short_pause_reason(reason: &str) -> String {
 }
 
 /// Formats one [`HeartbeatRun`] for the details history list (§18.4).
-pub(crate) fn format_run(run: &HeartbeatRun, client_tz: &str, session_id: Option<String>) -> RunView {
+pub(crate) fn format_run(
+    run: &HeartbeatRun,
+    client_tz: &str,
+    session_id: Option<String>,
+) -> RunView {
     let tz = parse_tz(None, client_tz);
     let time_text = format_month_day_time(run.scheduled_at, tz);
     let (label, tone, mut reason) = if let Some(cancelled) = &run.cancelled_reason {
@@ -611,8 +614,16 @@ pub(crate) fn format_run(run: &HeartbeatRun, client_tz: &str, session_id: Option
         match run.outcome {
             RunOutcome::Pending => ("Running", RunTone::Normal, None),
             RunOutcome::Submitted => ("Done", RunTone::Normal, None),
-            RunOutcome::SkippedBusy => ("Skipped", RunTone::Muted, Some("The Session was busy.".to_owned())),
-            RunOutcome::Missed => ("Missed", RunTone::Muted, Some("The Daemon was off.".to_owned())),
+            RunOutcome::SkippedBusy => (
+                "Skipped",
+                RunTone::Muted,
+                Some("The Session was busy.".to_owned()),
+            ),
+            RunOutcome::Missed => (
+                "Missed",
+                RunTone::Muted,
+                Some("The Daemon was off.".to_owned()),
+            ),
             RunOutcome::Archived => (
                 "Skipped",
                 RunTone::Muted,
@@ -628,11 +639,7 @@ pub(crate) fn format_run(run: &HeartbeatRun, client_tz: &str, session_id: Option
                 RunTone::Danger,
                 run.reason.map(short_denial_reason),
             ),
-            RunOutcome::Failed => (
-                "Failed",
-                RunTone::Danger,
-                run.failure_reason.clone(),
-            ),
+            RunOutcome::Failed => ("Failed", RunTone::Danger, run.failure_reason.clone()),
         }
     };
     if let Some(schedule) = &run.schedule
@@ -657,10 +664,10 @@ pub(crate) fn format_run(run: &HeartbeatRun, client_tz: &str, session_id: Option
 
 fn short_denial_reason(reason: DenialReason) -> String {
     match reason {
-        DenialReason::InteractivePermissionRequired => "A permission request was denied.".to_owned(),
-        DenialReason::ModeUnavailable => {
-            "The required Harness mode was unavailable.".to_owned()
+        DenialReason::InteractivePermissionRequired => {
+            "A permission request was denied.".to_owned()
         }
+        DenialReason::ModeUnavailable => "The required Harness mode was unavailable.".to_owned(),
     }
 }
 
@@ -792,9 +799,9 @@ mod tests {
             &TimeTrigger::OnUsageLimitReset,
             None,
             "UTC",
-            Some("Claude Code"),
+            Some("Alpha Harness"),
         );
-        assert_eq!(text, "when Claude Code resets");
+        assert_eq!(text, "when Alpha Harness resets");
         assert!(!mono);
 
         // Different zone appends short city name.
@@ -842,7 +849,7 @@ mod tests {
         let mut waiting = hb.clone();
         waiting.next_run = None;
         waiting.usage_wait = Some(UsageWait::Reset {
-            harness: "claude".into(),
+            harness: "alpha".into(),
             resets_at_epoch_seconds: Some(1_800_023_400), // 14:30 UTC
         });
         let st = heartbeat_state(&waiting, None, now, "UTC");
@@ -851,7 +858,7 @@ mod tests {
 
         // Waits for a reset, time unknown
         waiting.usage_wait = Some(UsageWait::Reset {
-            harness: "claude".into(),
+            harness: "alpha".into(),
             resets_at_epoch_seconds: None,
         });
         let st = heartbeat_state(&waiting, None, now, "UTC");
@@ -869,7 +876,7 @@ mod tests {
         // Paused by a Usage limit (with time and without)
         paused.pause_reason = Some("usage limit reached".into());
         paused.usage_wait = Some(UsageWait::Reset {
-            harness: "claude".into(),
+            harness: "alpha".into(),
             resets_at_epoch_seconds: Some(1_800_023_400),
         });
         let st = heartbeat_state(&paused, None, now, "UTC");

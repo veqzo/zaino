@@ -102,11 +102,17 @@ fn assert_dir_contains_no_text(root: &Path, needle: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-const LOGIN_OVERRIDES: [&str; 4] = [
+const LOGIN_OVERRIDES: [&str; 10] = [
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
     "CODEX_ACCESS_TOKEN",
     "OPENAI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+    "CODEX_AUTHAPI_BASE_URL",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_IDENTITY_TOKEN_SOURCE",
 ];
 
 /// Reruns `test` in a child process that has synthetic Codex login overrides, because
@@ -504,7 +510,7 @@ async fn codex_daemon_passes_system_prompt_and_mcp_strips_api_keys_keeps_home_un
         !env_names.contains(&"CODEX_API_KEY"),
         "CODEX_API_KEY leaked to child env: {env_names:?}"
     );
-    for name in ["CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"] {
+    for name in LOGIN_OVERRIDES {
         assert!(!env_names.contains(&name), "{name} leaked to child env");
     }
 

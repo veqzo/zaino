@@ -1371,7 +1371,7 @@ fn fake_classify_error(error: &serde_json::Value) -> UsageErrorKind {
 fn fake_app_server_reader() -> AppServerUsageReader {
     AppServerUsageReader {
         program: "fake-app-server",
-        checked_home: |home| Some(("TEST_HOME", home.to_owned())),
+        checked_home: |home| Ok(("TEST_HOME", home.to_owned())),
         args: &[],
         read_method: "account/rateLimits/read",
         read_params: fake_read_params,
@@ -1392,6 +1392,44 @@ fn write_node_script(dir: &Path, name: &str, body: &str) -> anyhow::Result<std::
 
 fn node_program() -> &'static std::ffi::OsStr {
     std::ffi::OsStr::new("node")
+}
+
+#[tokio::test]
+async fn refused_home_prevents_app_server_spawn() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let marker = home.path().join("spawned");
+    let script = write_node_script(
+        home.path(),
+        "probe.mjs",
+        r#"import fs from "node:fs"; fs.writeFileSync(process.argv[2], "started");"#,
+    )?;
+    let manager = Arc::new(manager(home.path())?);
+    let mut notifications = manager.notifications.subscribe();
+    let cancel = CancellationToken::new();
+    let mut reader = fake_app_server_reader();
+    reader.checked_home = |_| Err("synthetic_setting");
+    let args = [script.into_os_string(), marker.clone().into_os_string()];
+    let _demand = manager.demand();
+    let poll = manager.run_app_server_loop(
+        Harness::ALL[0],
+        node_program(),
+        &args,
+        &reader,
+        AppServerConfig {
+            poll_interval: Duration::from_secs(60),
+            read_timeout: Duration::from_secs(5),
+        },
+        cancel.clone(),
+    );
+    let verify = async {
+        let result = wait_published(&mut notifications).await;
+        cancel.cancel();
+        result
+    };
+    let ((), result) = tokio::join!(poll, verify);
+    result?;
+    assert!(!marker.try_exists()?);
+    Ok(())
 }
 
 #[tokio::test]

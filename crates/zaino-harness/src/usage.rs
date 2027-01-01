@@ -65,6 +65,9 @@ pub enum UsageErrorKind {
     Failed,
 }
 
+/// A checked home binding or the static name of the setting that prevents startup.
+pub type CheckedHome = Result<(&'static str, std::path::PathBuf), &'static str>;
+
 /// Persistent app-server Usage reader supplied as pure adapter data.
 #[derive(Clone, Copy)]
 pub struct AppServerUsageReader {
@@ -73,7 +76,7 @@ pub struct AppServerUsageReader {
     /// Fixed arguments placed after any Daemon override arguments.
     pub args: &'static [&'static str],
     /// Returns the checked native home binding, or refuses startup if config is unsafe.
-    pub checked_home: fn(&std::path::Path) -> Option<(&'static str, std::path::PathBuf)>,
+    pub checked_home: fn(&std::path::Path) -> CheckedHome,
     /// JSON-RPC method used to read current rate limits.
     pub read_method: &'static str,
     /// Builds the JSON-RPC parameters sent with each `read_method` request.

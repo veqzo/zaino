@@ -64,6 +64,7 @@ impl UsageManager {
         let mut state = PollState::new(config.poll_interval, reader.refusal_limit);
         let mut restart_backoff = Backoff::default();
         let mut restart_attempt: u64 = 0;
+        let mut refusal_logged = false;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
@@ -90,8 +91,14 @@ impl UsageManager {
                 }
                 break;
             }
-            let Some(mut child) =
-                spawn_app_server(program, leading_args, reader, self.paths.home_dir()).await
+            let Some(mut child) = spawn_app_server(
+                program,
+                leading_args,
+                reader,
+                self.paths.home_dir(),
+                &mut refusal_logged,
+            )
+            .await
             else {
                 let Some(wait_until) = self
                     .record_restart(harness, &mut restart_attempt, &mut restart_backoff)
@@ -552,12 +559,24 @@ async fn spawn_app_server(
     leading_args: &[std::ffi::OsString],
     reader: &AppServerUsageReader,
     working_dir: &Path,
+    refusal_logged: &mut bool,
 ) -> Option<AppServerChild> {
     let check = reader.checked_home;
     let home = working_dir.to_owned();
-    let (name, root) = tokio::task::spawn_blocking(move || check(&home))
+    let (name, root) = match tokio::task::spawn_blocking(move || check(&home))
         .await
-        .ok()??;
+        .ok()?
+    {
+        Ok(binding) => binding,
+        Err(key) => {
+            if !*refusal_logged {
+                tracing::warn!(key, "Usage probe refused");
+                *refusal_logged = true;
+            }
+            return None;
+        }
+    };
+    *refusal_logged = false;
     let mut command = crate::arena::async_child(program);
     command.env(name, root);
     command.args(leading_args);

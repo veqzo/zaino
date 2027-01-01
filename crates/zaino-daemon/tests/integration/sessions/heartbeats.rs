@@ -533,3 +533,6 @@ async fn wrong_mode_refuses_prompt_or_cancels_active_turn() -> anyhow::Result<()
     }
     Ok(())
 }
+
+#[cfg(unix)]
+mod pr_watch;

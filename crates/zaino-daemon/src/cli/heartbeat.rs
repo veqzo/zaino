@@ -15,12 +15,16 @@ pub(super) enum TriggerCommand {
     /// Manage Schedules on the running Daemon.
     #[command(subcommand)]
     Schedule(ScheduleCommand),
+    /// Watch GitHub pull request reviews and checks.
+    #[command(subcommand)]
+    PrWatch(PrWatchCommand),
 }
 
 impl TriggerCommand {
     pub(super) fn run(self, out: &mut dyn Write) -> Result<()> {
         match self {
             Self::Heartbeat(command) => command.run(out),
+            Self::PrWatch(command) => command.run(out),
             Self::Schedule(command) => command.run(out),
         }
     }
@@ -162,6 +166,57 @@ impl ScheduleCommand {
             Self::Resume { id } => (Method::ScheduleResume, json!({"id":id})),
             Self::Delete { id } => (Method::ScheduleDelete, json!({"id":id})),
             Self::History { id } => (Method::ScheduleHistory, json!({"id":id})),
+        };
+        send(method, params, out)
+    }
+}
+#[derive(Debug, clap::Subcommand)]
+pub(super) enum PrWatchCommand {
+    /// Watch OWNER/REPO and pull request NUMBER for a Session.
+    Create {
+        session_id: String,
+        repo: String,
+        number: u64,
+        #[arg(long, default_value_t = 10)]
+        max_runs: u32,
+    },
+    List,
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
+    History {
+        id: String,
+    },
+}
+
+impl PrWatchCommand {
+    pub(super) fn run(self, out: &mut dyn Write) -> Result<()> {
+        let (method, params) = match self {
+            Self::Create {
+                session_id,
+                repo,
+                number,
+                max_runs,
+            } => (
+                Method::PrWatchCreate,
+                serde_json::to_value(zaino_protocol::PrWatchCreate {
+                    session_id,
+                    repo,
+                    number,
+                    max_runs,
+                })?,
+            ),
+            Self::List => (Method::PrWatchList, json!({})),
+            Self::Pause { id } => (Method::PrWatchPause, json!({"id":id})),
+            Self::Resume { id } => (Method::PrWatchResume, json!({"id":id})),
+            Self::Delete { id } => (Method::PrWatchDelete, json!({"id":id})),
+            Self::History { id } => (Method::PrWatchHistory, json!({"id":id})),
         };
         send(method, params, out)
     }

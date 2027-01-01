@@ -148,10 +148,13 @@ impl Method {
             | Self::SyncRun
             | Self::SettingsUpdate
             | Self::SchedulePause
+            | Self::PrWatchPause
             | Self::HeartbeatPause
             | Self::ScheduleResume
+            | Self::PrWatchResume
             | Self::HeartbeatResume
             | Self::ScheduleDelete
+            | Self::PrWatchDelete
             | Self::HeartbeatDelete
             | Self::WorkspaceAdd
             | Self::WorkspaceCancelOperation
@@ -189,13 +192,16 @@ impl Method {
             | Self::SessionProgressRefresh
             | Self::LineupList
             | Self::ScheduleList
+            | Self::PrWatchList
             | Self::HeartbeatList
             | Self::ScheduleHistory
+            | Self::PrWatchHistory
             | Self::HeartbeatHistory
             | Self::UsageGet
             | Self::UsageRefresh
             | Self::RtkStatus => MethodRule::quick(self.as_str(), RepeatRule::Read),
             Self::ScheduleCreate
+            | Self::PrWatchCreate
             | Self::HeartbeatCreate
             | Self::RelayManage
             | Self::SessionUpload

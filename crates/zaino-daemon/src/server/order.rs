@@ -85,13 +85,19 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         Method::SchedulePause
         | Method::ScheduleResume
         | Method::ScheduleDelete
+        | Method::PrWatchCreate
         | Method::HeartbeatCreate
+        | Method::PrWatchPause
         | Method::HeartbeatPause
+        | Method::PrWatchResume
         | Method::HeartbeatResume
+        | Method::PrWatchDelete
         | Method::HeartbeatDelete => changes(Lane::Heartbeats),
         Method::ScheduleList
         | Method::ScheduleHistory
+        | Method::PrWatchList
         | Method::HeartbeatList
+        | Method::PrWatchHistory
         | Method::HeartbeatHistory => follows(vec![Lane::Heartbeats]),
         Method::RtkInstall => changes(Lane::Rtk),
         Method::RtkWire => Rule {

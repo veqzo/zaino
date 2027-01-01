@@ -163,6 +163,7 @@ pub(crate) async fn dispatch_request(
         Method::LineupList => lineup::list(state, req.params).await,
         Method::LineupActivate => lineup::activate(state, req.params).await,
         Method::LineupUpdate => lineup::update(state, req.params).await,
+        Method::PrWatchCreate => state.heartbeats.watch(&state.sessions, req.params).await,
         Method::HeartbeatCreate => state.heartbeats.create(&state.sessions, req.params).await,
         Method::ScheduleCreate => state.heartbeats.schedule(&state.sessions, req.params).await,
         Method::ScheduleList
@@ -170,10 +171,15 @@ pub(crate) async fn dispatch_request(
         | Method::ScheduleResume
         | Method::ScheduleDelete
         | Method::ScheduleHistory
+        | Method::PrWatchList
         | Method::HeartbeatList
+        | Method::PrWatchPause
         | Method::HeartbeatPause
+        | Method::PrWatchResume
         | Method::HeartbeatResume
+        | Method::PrWatchDelete
         | Method::HeartbeatDelete
+        | Method::PrWatchHistory
         | Method::HeartbeatHistory => state.heartbeats.request(method, req.params).await,
         Method::UsageGet => match reject_unexpected_params(req.params) {
             Ok(()) => to_json(&state.usage.get().await),

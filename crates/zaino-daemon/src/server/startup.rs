@@ -145,6 +145,8 @@ pub(super) async fn start_with_github(
     };
     let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
     let mut usage_tasks = usage.start_pollers(&run_shutdown);
+    #[cfg(feature = "test-support")]
+    let test_usage = Arc::clone(&usage);
     let connections = super::Connections::default();
     let state = ServerState {
         heartbeats,
@@ -243,6 +245,8 @@ pub(super) async fn start_with_github(
         shutdown: config.shutdown,
         #[cfg(feature = "test-support")]
         harnesses,
+        #[cfg(feature = "test-support")]
+        test_usage,
         #[cfg(test)]
         agent_task,
         #[cfg(test)]

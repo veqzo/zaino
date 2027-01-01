@@ -80,6 +80,24 @@ pub struct HeartbeatId {
     pub id: String,
 }
 
+/// Usage event that a trigger is waiting for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UsageWait {
+    /// No Usage limit has been observed yet.
+    Limit {
+        /// Harness monitored by the trigger.
+        harness: String,
+    },
+    /// An exhausted Harness must regain capacity.
+    Reset {
+        /// Harness that reported the limit.
+        harness: String,
+        /// Latest reported reset, or null when unknown.
+        resets_at_epoch_seconds: Option<u64>,
+    },
+}
+
 /// Create, pause, resume and delete return one item. List returns an array.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Heartbeat<T = HeartbeatCreate> {
@@ -93,6 +111,9 @@ pub struct Heartbeat<T = HeartbeatCreate> {
     pub runs: u32,
     /// A reason disables delivery until resumed.
     pub pause_reason: Option<String>,
+    /// Current wait, computed for list responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_wait: Option<UsageWait>,
     /// Name of the client that created this trigger, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,

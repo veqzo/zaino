@@ -66,6 +66,7 @@ mod tests {
             next_run: Some(1_800_000_000),
             runs: 1,
             pause_reason: None,
+            usage_wait: None,
             created_by: Some("zaino-cli".into()),
         }]);
         mock.set_schedules(vec![Schedule {
@@ -82,6 +83,7 @@ mod tests {
             next_run: None,
             runs: 0,
             pause_reason: Some("manual".into()),
+            usage_wait: None,
             created_by: Some("zaino-client".into()),
         }]);
         mock.set_pr_watches(vec![PrWatch {
@@ -96,6 +98,7 @@ mod tests {
             next_run: Some(1_800_000_060),
             runs: 2,
             pause_reason: None,
+            usage_wait: None,
             created_by: None,
         }]);
         mock.set_trigger_history(
@@ -390,6 +393,7 @@ mod tests {
             next_run: None,
             runs: 0,
             pause_reason: None,
+            usage_wait: None,
             created_by: Some("other-client".into()),
         }]);
         app.update(|cx| {

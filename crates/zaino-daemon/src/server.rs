@@ -305,6 +305,8 @@ pub struct ServeHandle {
     pub shutdown: CancellationToken,
     #[cfg(feature = "test-support")]
     harnesses: Arc<HarnessRegistry>,
+    #[cfg(feature = "test-support")]
+    test_usage: Arc<crate::usage::UsageManager>,
     #[cfg(test)]
     agent_task: tokio::task::AbortHandle,
     #[cfg(test)]

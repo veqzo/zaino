@@ -3,6 +3,32 @@ use super::{
     head_watcher, heartbeat, start_with_github,
 };
 
+impl ServeHandle {
+    /// Synchronizes a simulated poll with a limit reported by a turn.
+    pub async fn test_usage_limited(&self, harness: zaino_harness::Harness) -> bool {
+        self.test_usage
+            .get()
+            .await
+            .harnesses
+            .get(harness.as_str())
+            .is_some_and(|snapshot| snapshot.status == zaino_protocol::UsageStatus::Limited)
+    }
+
+    /// Supplies a poller observation without a Client refresh.
+    pub fn test_usage_read(
+        &self,
+        harness: zaino_harness::Harness,
+        windows: Vec<zaino_protocol::UsageWindowDto>,
+    ) -> anyhow::Result<()> {
+        self.test_usage
+            .events
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Usage listener unavailable"))?
+            .send(crate::usage::UsageEvent::Read(harness, windows))
+            .map_err(|_| anyhow::anyhow!("Usage listener stopped"))
+    }
+}
+
 /// Starts a server with Unix seconds controlled by the test.
 pub async fn start_server_with_clock(
     config: ServeConfig,

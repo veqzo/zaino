@@ -609,6 +609,13 @@ impl TriggersViewModel {
         }
     }
 
+    /// The title of the Session that created a trigger, when a Session did.
+    pub(crate) fn creator_title(&self, created_by: &str) -> Option<&str> {
+        let session_id = created_by.strip_prefix("mcp:").unwrap_or(created_by);
+        let (title, found) = self.session_title(session_id);
+        found.then_some(title)
+    }
+
     pub(crate) fn workspace_name(&self, workspace_id: &str) -> (&str, bool) {
         match self.workspace_names.get(workspace_id) {
             Some(name) if !name.trim().is_empty() => (name.as_str(), true),
@@ -791,5 +798,16 @@ mod tests {
             format::denial_reason_text(zaino_protocol::DenialReason::InteractivePermissionRequired),
             "Unattended turn denied interactive permission"
         );
+    }
+
+
+    #[test]
+    fn a_session_that_asked_for_a_schedule_is_named_as_its_creator() {
+        let mut model = TriggersViewModel::new();
+        model
+            .session_titles
+            .insert("sess-1".into(), "Night planner".into());
+        assert_eq!(model.creator_title("mcp:sess-1"), Some("Night planner"));
+        assert_eq!(model.creator_title("zaino-cli"), None);
     }
 }

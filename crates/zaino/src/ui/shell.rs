@@ -212,6 +212,7 @@ pub struct ZainoShell {
     sidebar_focus: SidebarFocus,
     packages: Entity<SkillPackagesPage>,
     triggers: Entity<triggers::TriggersPage>,
+    trigger_pill_open: bool,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,

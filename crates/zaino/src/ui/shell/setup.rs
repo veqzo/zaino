@@ -121,6 +121,7 @@ impl ZainoShell {
             sidebar_focus: views.sidebar_focus,
             packages: views.packages,
             triggers: views.triggers,
+            trigger_pill_open: false,
             retry_focus: cx.focus_handle().tab_stop(true),
             retry_focus_pending: false,
             mode_highlight: SlidingHighlight::new_at(

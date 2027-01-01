@@ -2,15 +2,21 @@
 
 use chrono_tz::Tz;
 use gpui::prelude::FluentBuilder as _;
-use gpui::{Div, InteractiveElement as _, ParentElement as _, Stateful, Styled as _, div};
+use gpui::{
+    BoxShadow, Div, InteractiveElement as _, ParentElement as _, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, div, point, px,
+};
 
 use crate::assets::IconName;
+use crate::daemon_client::{TriggerAction, TriggerKind};
 use crate::model::triggers::{
-    TriggerDot, TriggerSortBucket, TriggersViewModel, format::format_hh_mm, heartbeat_state,
-    pr_watch_state,
+    TriggerDot, TriggerKey, TriggerSortBucket, TriggersViewModel, format::format_hh_mm,
+    format_trigger_time, heartbeat_state, pr_watch_state, pr_watch_time_text,
 };
 use crate::theme::{colors, tabular_figures, unit};
 use crate::ui::components::icon;
+
+pub(crate) const POPOVER_WIDTH: f32 = 320.0;
 
 /// Summary displayed in the composer context row pill for one Session (§18.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +24,230 @@ pub(crate) struct TriggerPillSummary {
     pub(crate) label: String,
     pub(crate) extra_count: usize,
     pub(crate) dot: TriggerDot,
+}
+
+/// One row shown inside the 320px composer trigger pill popover (§18.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TriggerPillRow {
+    pub(crate) key: TriggerKey,
+    pub(crate) dot: TriggerDot,
+    pub(crate) title: String,
+    pub(crate) time_text: String,
+    pub(crate) state_text: String,
+    pub(crate) paused: bool,
+}
+
+impl TriggerPillRow {
+    pub(crate) fn toggle_action(&self) -> TriggerAction {
+        if self.paused {
+            TriggerAction::Resume
+        } else {
+            TriggerAction::Pause
+        }
+    }
+}
+
+/// Collects the non-complete triggers attached to `session_id` for the popover (§18.6).
+pub(crate) fn session_trigger_rows(
+    model: &TriggersViewModel,
+    session_id: &str,
+    now_secs: i64,
+) -> Vec<TriggerPillRow> {
+    let mut rows = Vec::new();
+    for hb in &model.snapshot.heartbeats {
+        if hb.config.session_id != session_id {
+            continue;
+        }
+        let st = heartbeat_state(hb, None, now_secs, &model.client_timezone);
+        if st.bucket == TriggerSortBucket::Complete {
+            continue;
+        }
+        let (time_text, _) = format_trigger_time(
+            &hb.config.trigger,
+            hb.config.timezone.as_deref(),
+            &model.client_timezone,
+            None,
+        );
+        let first_line = hb.config.prompt.lines().next().unwrap_or("").trim();
+        let title = if first_line.is_empty() {
+            "Heartbeat".to_owned()
+        } else {
+            first_line.to_owned()
+        };
+        rows.push(TriggerPillRow {
+            key: TriggerKey::new(TriggerKind::Heartbeat, &hb.id),
+            dot: st.dot,
+            title,
+            time_text,
+            state_text: st.text,
+            paused: hb.pause_reason.is_some(),
+        });
+    }
+    for watch in &model.snapshot.pr_watches {
+        if watch.config.session_id != session_id {
+            continue;
+        }
+        let st = pr_watch_state(watch, None, now_secs, &model.client_timezone);
+        if st.bucket == TriggerSortBucket::Complete {
+            continue;
+        }
+        let title = match &watch.title {
+            Some(t) if !t.trim().is_empty() => format!("#{} {t}", watch.config.number),
+            _ => format!("{}#{}", watch.config.repo, watch.config.number),
+        };
+        rows.push(TriggerPillRow {
+            key: TriggerKey::new(TriggerKind::PrWatch, &watch.id),
+            dot: st.dot,
+            title,
+            time_text: pr_watch_time_text().to_owned(),
+            state_text: st.text,
+            paused: watch.pause_reason.is_some(),
+        });
+    }
+    rows
+}
+
+/// Renders the 320px popover above the composer trigger pill (§18.6, look of §11).
+pub(crate) fn render_trigger_popover<F, G, T>(
+    rows: &[TriggerPillRow],
+    cx: &mut gpui::Context<T>,
+    on_toggle: F,
+    on_open_triggers: G,
+) -> Stateful<Div>
+where
+    T: 'static,
+    F: Fn(&mut T, TriggerKind, String, TriggerAction, &mut gpui::Context<T>) + 'static + Clone,
+    G: Fn(&mut T, &mut gpui::Window, &mut gpui::Context<T>) + 'static,
+{
+    let mut card = div()
+        .id("trigger-pill-popover")
+        .debug_selector(|| "trigger-pill-popover".into())
+        .w(unit(POPOVER_WIDTH))
+        .p(unit(6.0))
+        .rounded(unit(12.0))
+        .bg(colors::BG_POPOVER.to_hsla())
+        .border_1()
+        .border_color(colors::BORDER_POPOVER.to_hsla())
+        .shadow(vec![BoxShadow {
+            color: gpui::hsla(0.0, 0.0, 0.0, 0.55),
+            offset: point(px(0.0), px(18.0)),
+            blur_radius: px(40.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .gap(unit(2.0));
+
+    for (idx, row) in rows.iter().enumerate() {
+        let dot_color = match row.dot {
+            TriggerDot::Success | TriggerDot::SuccessPulse => Some(colors::SUCCESS),
+            TriggerDot::Warning => Some(colors::WARNING),
+            TriggerDot::Danger => Some(colors::DANGER),
+            TriggerDot::Muted => Some(colors::TEXT_MUTED),
+            TriggerDot::None => None,
+        };
+        let action = row.toggle_action();
+        let row_kind = row.key.kind;
+        let row_id = row.key.id.clone();
+        let on_toggle_cb = on_toggle.clone();
+        let toggle_label = if row.paused { "Resume" } else { "Pause" };
+        card = card.child(
+            div()
+                .id(SharedString::from(format!("trigger-pill-row-{idx}")))
+                .px(unit(8.0))
+                .py(unit(6.0))
+                .rounded(unit(8.0))
+                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                .flex()
+                .items_center()
+                .gap(unit(8.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(unit(6.0))
+                        .h(unit(6.0))
+                        .rounded_full()
+                        .when_some(dot_color, |el, c| el.bg(c.to_hsla())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(unit(1.0))
+                        .child(
+                            div()
+                                .text_size(unit(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(colors::TEXT.to_hsla())
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(row.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(unit(11.0))
+                                .font_features(tabular_figures())
+                                .text_color(colors::TEXT_MUTED.to_hsla())
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(format!("{} · {}", row.time_text, row.state_text)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("trigger-pill-toggle-{idx}")))
+                        .debug_selector(move || format!("trigger-pill-toggle-{idx}"))
+                        .flex_shrink_0()
+                        .h(unit(26.0))
+                        .px(unit(9.0))
+                        .rounded(unit(8.0))
+                        .border_1()
+                        .border_color(colors::BORDER.to_hsla())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(unit(11.5))
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            on_toggle_cb(this, row_kind, row_id.clone(), action, cx);
+                        }))
+                        .child(toggle_label),
+                ),
+        );
+    }
+
+    card.child(
+        div()
+            .h(px(1.0))
+            .my(unit(4.0))
+            .mx(unit(4.0))
+            .bg(colors::BG_SEGMENT.to_hsla()),
+    )
+    .child(
+        div()
+            .id("trigger-pill-open-triggers")
+            .debug_selector(|| "trigger-pill-open-triggers".into())
+            .h(unit(30.0))
+            .px(unit(8.0))
+            .rounded(unit(8.0))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(unit(12.5))
+            .text_color(colors::TEXT_2.to_hsla())
+            .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_open_triggers(this, window, cx);
+            }))
+            .child("Open in Triggers"),
+    )
 }
 
 /// Computes the composer pill summary for `session_id` from non-complete triggers.

@@ -9,16 +9,16 @@ use tokio::sync::oneshot;
 use zaino_protocol::InitializeResult;
 
 use super::{Launch, ZainoShell};
-use crate::daemon_client::DaemonClient;
 use crate::daemon_client::ws::{RemoteCleanup, WsDaemonClient};
+use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::daemon_launcher::{
-    DaemonLaunchConfig, LaunchedDaemon, ManagedDaemonProcess, RESTART_STOP_TIMEOUT,
-    connect_after_restart, connect_or_launch,
+    DaemonLaunchConfig, DaemonLaunchError, LaunchedDaemon, ManagedDaemonProcess,
+    RESTART_STOP_TIMEOUT, connect_after_restart, connect_or_launch,
 };
 use crate::model::settings::RemoteTransport;
 
 pub(super) type ConnectFuture =
-    Pin<Box<dyn Future<Output = Result<ConnectedDaemon, String>> + Send + 'static>>;
+    Pin<Box<dyn Future<Output = Result<ConnectedDaemon, DaemonLaunchError>> + Send + 'static>>;
 
 pub(super) struct ConnectedDaemon {
     client: Arc<dyn DaemonClient>,
@@ -66,7 +66,7 @@ impl Connector for LiveConnector {
 async fn connect_live(
     target: Option<RemoteTransport>,
     launch: Launch,
-) -> Result<LaunchedDaemon, String> {
+) -> Result<LaunchedDaemon, DaemonLaunchError> {
     if let Some(target) = target {
         return match target {
             RemoteTransport::Relay { target, .. } => {
@@ -81,16 +81,15 @@ async fn connect_live(
             init,
             process: None,
         })
-        .map_err(|err| err.to_string());
+        .map_err(DaemonLaunchError::Client);
     }
-    let config = DaemonLaunchConfig::from_env().map_err(|err| err.to_string())?;
+    let config = DaemonLaunchConfig::from_env()?;
     match launch {
         Launch::Fresh => connect_or_launch(&config).await,
         Launch::AfterRestart(previous) => {
             connect_after_restart(&config, previous, RESTART_STOP_TIMEOUT).await
         }
     }
-    .map_err(|err| err.to_string())
 }
 
 pub(super) fn live_connector() -> Arc<dyn Connector> {
@@ -113,7 +112,7 @@ impl Connector for MockConnector {
             if let Some(previous) = previous_cleanup {
                 previous.stop().await;
             }
-            let init = client.initialize().await.map_err(|err| err.to_string())?;
+            let init = client.initialize().await?;
             Ok(ConnectedDaemon {
                 client,
                 init,
@@ -143,9 +142,12 @@ impl ZainoShell {
         });
 
         self.connecting = Some(cx.spawn(async move |this, cx| {
-            let outcome = rx
-                .await
-                .unwrap_or_else(|_| Err("daemon connection task stopped unexpectedly".to_owned()));
+            let outcome = rx.await.unwrap_or_else(|_| {
+                Err(DaemonClientError::Transport {
+                    detail: "daemon connection task stopped unexpectedly".to_owned(),
+                }
+                .into())
+            });
             drop(this.update(cx, |shell, cx| {
                 shell.finish_connect_attempt(outcome, cx);
             }));
@@ -154,7 +156,7 @@ impl ZainoShell {
 
     fn finish_connect_attempt(
         &mut self,
-        outcome: Result<ConnectedDaemon, String>,
+        outcome: Result<ConnectedDaemon, DaemonLaunchError>,
         cx: &mut Context<Self>,
     ) {
         match outcome {
@@ -166,7 +168,20 @@ impl ZainoShell {
             Err(reason) => {
                 tracing::warn!("zaino-daemon unavailable; entering offline state");
                 let previous = (*self.connection).clone();
-                self.connection.mark_offline(reason);
+                if matches!(
+                    reason,
+                    DaemonLaunchError::Client(
+                        DaemonClientError::RelayRefused(_)
+                            | DaemonClientError::IncompatibleProtocolVersion { .. }
+                            | DaemonClientError::Rpc {
+                                code: zaino_protocol::INCOMPATIBLE_VERSION,
+                                ..
+                            }
+                    )
+                ) {
+                    self.auto_reconnect = false;
+                }
+                self.connection.mark_offline(reason.to_string());
                 if self.auto_reconnect && !self.quitting {
                     self.schedule_reconnect(cx);
                 } else {
@@ -447,6 +462,46 @@ mod tests {
         String::from_utf8_lossy(&output.stdout)
             .split_whitespace()
             .any(|word| word == pid)
+    }
+
+    #[gpui::test]
+    async fn permanent_refusals_require_manual_retry(app: &mut TestAppContext) {
+        use crate::daemon_client::DaemonClientError;
+        use crate::model::connection::ConnectionState;
+
+        let mut fixture = Fixture::new(app).await;
+        for error in [
+            DaemonClientError::IncompatibleProtocolVersion {
+                expected: 1,
+                received: 2,
+            },
+            DaemonClientError::Rpc {
+                code: zaino_protocol::INCOMPATIBLE_VERSION,
+                message: "incompatible version".into(),
+                data: None,
+            },
+            DaemonClientError::RelayRefused("Daemon key changed"),
+            DaemonClientError::RelayRefused("Daemon refused this Client. Pair again."),
+        ] {
+            let reason = error.to_string();
+            fixture.shell.update(&mut fixture.view, |shell, cx| {
+                shell.auto_reconnect = true;
+                shell.finish_connect_attempt(Err(error.into()), cx);
+                assert_eq!(
+                    *shell.connection,
+                    ConnectionState::Offline {
+                        reason,
+                        retry_pending: false,
+                    }
+                );
+                assert!(shell.reconnect_timer.is_none());
+            });
+        }
+        let button = fixture.wait_selector("offline-reconnect-btn");
+        fixture
+            .view
+            .simulate_click(button.center(), Modifiers::default());
+        fixture.wait_until("manual retry", |fixture| fixture.connected());
     }
 
     #[gpui::test]

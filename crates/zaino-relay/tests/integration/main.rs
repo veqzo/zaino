@@ -38,6 +38,8 @@ async fn routes_only_to_addressed_peer() -> anyhow::Result<()> {
 async fn foreign_key_cannot_claim_known_id() -> anyhow::Result<()> {
     let url = server(None)?;
     let owner = identity(&[1; 32])?;
+    let mut registered = connect_daemon(&url, None, &owner).await?;
+    let mut peer = connect_client(&url, None, registered.id()).await?;
     let foreign = identity(&[2; 32])?;
     let (mut ws, _) = connect_async(&url).await?;
     let mut claim = vec![1];
@@ -52,8 +54,25 @@ async fn foreign_key_cannot_claim_known_id() -> anyhow::Result<()> {
     ws.send(Message::binary(foreign.sign(&challenge).as_ref().to_vec()))
         .await?;
     assert!(!matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
-    let _registered = connect_daemon(&url, None, &owner).await?;
-    assert!(connect_daemon(&url, None, &owner).await.is_err());
+    peer.send(peer.client_id(), &[1]).await?;
+    assert_eq!(registered.recv().await?.1, [1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_replacement_closes_previous_routes() -> anyhow::Result<()> {
+    let url = server(None)?;
+    let owner = identity(&[1; 32])?;
+    let mut old = connect_daemon(&url, None, &owner).await?;
+    let mut first = connect_client(&url, None, old.id()).await?;
+    let mut second = connect_client(&url, None, old.id()).await?;
+    let mut new = connect_daemon(&url, None, &owner).await?;
+    let mut peer = connect_client(&url, None, new.id()).await?;
+    assert!(old.recv().await.is_err());
+    assert!(first.recv().await.is_err());
+    assert!(second.recv().await.is_err());
+    peer.send(peer.client_id(), &[2]).await?;
+    assert_eq!(new.recv().await?.1, [2]);
     Ok(())
 }
 
@@ -78,6 +97,27 @@ async fn pair() -> anyhow::Result<(zaino_relay::Connection, zaino_relay::Connect
     let daemon = connect_daemon(&url, None, &identity(&[1; 32])?).await?;
     let client = connect_client(&url, None, daemon.id()).await?;
     Ok((daemon, client))
+}
+
+#[tokio::test]
+async fn simultaneous_large_frames() -> anyhow::Result<()> {
+    let (daemon, client) = pair().await?;
+    let id = client.client_id();
+    let exchange = |mut peer: zaino_relay::Connection, byte: u8| async move {
+        // A maximum-size RPC frame takes 17 Noise records.
+        for _ in 0..17 {
+            peer.send(id, &vec![byte; 65535]).await?;
+        }
+        for _ in 0..17 {
+            assert_eq!(peer.recv().await?.1, vec![3 - byte; 65535]);
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::try_join!(exchange(daemon, 1), exchange(client, 2))
+    })
+    .await??;
+    Ok(())
 }
 
 #[tokio::test]
@@ -319,7 +359,16 @@ async fn relay_limits_attachments_per_daemon() -> anyhow::Result<()> {
     for _ in 0..64 {
         peers.push(connect_client(&url, None, daemon.id()).await?);
     }
-    assert!(connect_client(&url, None, daemon.id()).await.is_err());
+    let refusal = connect_client(&url, None, daemon.id())
+        .await
+        .err()
+        .expect("at capacity");
+    assert_eq!(refusal.to_string(), "daemon busy");
+    let refusal = zaino_relay::open(&url, None, daemon.id(), &[1; 32], &[2; 32], None)
+        .await
+        .err()
+        .expect("at capacity");
+    assert_eq!(refusal.to_string(), "daemon busy");
     let other = connect_daemon(&url, None, &identity(&[2; 32])?).await?;
     connect_client(&url, None, other.id()).await?;
     Ok(())

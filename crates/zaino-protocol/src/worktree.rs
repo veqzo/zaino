@@ -38,6 +38,9 @@ pub struct WorkspaceArchiveParams {
     /// The caller confirmed removal of uncommitted changes.
     #[serde(default)]
     pub force: bool,
+    /// Worktree revision returned by the Daemon when it requested confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
 }
 
 /// Parameters for running a Workspace's check script.

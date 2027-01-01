@@ -78,6 +78,7 @@ async fn silent_daemon_becomes_offline() -> anyhow::Result<()> {
         let error = client
             .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
                 workspace_id: "ws-1".to_owned(),
+                confirmation: None,
                 force: false,
             })
             .await
@@ -448,6 +449,7 @@ async fn mock_daemon_client_archives_only_managed_worktrees() -> anyhow::Result<
     let refused = mock
         .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
             workspace_id: normal.id.clone(),
+            confirmation: None,
             force: false,
         })
         .await
@@ -465,6 +467,7 @@ async fn mock_daemon_client_archives_only_managed_worktrees() -> anyhow::Result<
     let refused = mock
         .workspace_archive(zaino_protocol::WorkspaceArchiveParams {
             workspace_id: managed.id.clone(),
+            confirmation: None,
             force: false,
         })
         .await
@@ -479,6 +482,7 @@ async fn mock_daemon_client_archives_only_managed_worktrees() -> anyhow::Result<
     let mut notifications = mock.subscribe_notifications();
     mock.workspace_archive(zaino_protocol::WorkspaceArchiveParams {
         workspace_id: managed.id.clone(),
+        confirmation: None,
         force: true,
     })
     .await?;

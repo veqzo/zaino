@@ -463,6 +463,7 @@ async fn execute(
                     .ok_or("Expected boolean force")?;
                 let parsed = zaino_protocol::WorkspaceArchiveParams {
                     workspace_id: target.workspace_id,
+                    confirmation: None,
                     force,
                 };
                 return super::handlers::workspace::archive_workspace(

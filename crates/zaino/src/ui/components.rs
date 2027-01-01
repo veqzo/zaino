@@ -155,6 +155,7 @@ macro_rules! dialogs {
 dialogs! {
     Package => "add-package",
     Pin => "ticket-pin",
+    Archive => "archive-dialog",
     Restart => "restart-dialog",
     Hold => "hold-delete",
     AddDaemon => "add-daemon-dialog",

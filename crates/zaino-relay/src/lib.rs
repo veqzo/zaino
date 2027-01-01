@@ -72,8 +72,8 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, accept_async_with_config, connect_async, tungstenite::Message,
-    tungstenite::protocol::WebSocketConfig,
+    MaybeTlsStream, WebSocketStream, accept_async_with_config, connect_async_with_config,
+    tungstenite::Message, tungstenite::protocol::WebSocketConfig,
 };
 use zaino_protocol::relay::{ClientId, Event, decode, encode};
 
@@ -219,7 +219,7 @@ async fn connect(
     key: Option<&Ed25519KeyPair>,
 ) -> Result<Connection> {
     validate_endpoint(url, token)?;
-    let (mut socket, _) = connect_async(url).await?;
+    let (mut socket, _) = connect_async_with_config(url, None, true).await?;
     let mut hello = vec![u8::from(key.is_some())];
     hello.extend(id.0);
     hello.extend(token.unwrap_or_default().as_bytes());
@@ -483,6 +483,7 @@ const READ_LIMIT: u64 = 128 * 1024;
 
 async fn register(stream: TcpStream, token: Option<Arc<str>>, url: &str) -> Result<Registered> {
     timeout(Duration::from_secs(3), async {
+        stream.set_nodelay(true)?;
         let stream = socket::Limited::new(stream);
         let config = WebSocketConfig::default()
             .read_buffer_size(8192)

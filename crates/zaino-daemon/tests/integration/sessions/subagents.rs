@@ -170,6 +170,10 @@ async fn claude_subagent_history_is_marked_on_replay_without_rewriting_storage()
             assert_eq!(event["event"]["update"]["_meta"]["subagent"], true);
         }
     }
+    wait_for_event(&mut watch, |event| {
+        event["event"]["kind"] == "state_changed" && event["event"]["state"] == "idle"
+    })
+    .await?;
 
     drop(ws);
     drop(watch);

@@ -130,8 +130,8 @@ where
         .border_color(colors::BORDER_POPOVER.to_hsla())
         .shadow(vec![BoxShadow {
             color: gpui::hsla(0.0, 0.0, 0.0, 0.55),
-            offset: point(px(0.0), px(18.0)),
-            blur_radius: px(40.0),
+            offset: point(px(0.0), px(18.0)), // fixed-px: popover shadow offset
+            blur_radius: px(40.0),            // fixed-px: popover shadow blur
             spread_radius: px(0.0),
             inset: false,
         }])

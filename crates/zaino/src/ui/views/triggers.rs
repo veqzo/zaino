@@ -44,6 +44,7 @@ pub(crate) enum TriggersEvent {
 /// Cached GPUI view for Heartbeats, Schedules, and PR Watches (§18).
 pub(crate) struct TriggersPage {
     pub(crate) model: TriggersViewModel,
+    pub(crate) harness_modes: BTreeMap<String, Vec<zaino_protocol::SessionSelectionOption>>,
     pub(crate) focus: TriggersFocus,
     pub(crate) client: Option<Arc<dyn DaemonClient>>,
     client_generation: u64,
@@ -69,6 +70,7 @@ impl TriggersPage {
     pub(crate) fn new(runtime: Arc<Runtime>, fonts: FontFamilies, cx: &mut Context<Self>) -> Self {
         Self {
             model: TriggersViewModel::new(),
+            harness_modes: BTreeMap::new(),
             focus: TriggersFocus::new(cx),
             client: None,
             client_generation: 0,
@@ -108,6 +110,7 @@ impl TriggersPage {
         self.request_shown_at.clear();
         self.changed_request_notice = None;
         if !client_is_missing {
+            self.harness_modes.clear();
             self.details_opened_at = None;
             self.details_closing = None;
             self.row_focus.clear();
@@ -507,11 +510,20 @@ impl Render for TriggersPage {
             ));
 
         if let Some(form) = &self.model.create_form {
-            let modes: &[zaino_protocol::SessionSelectionOption] = self
-                .model
-                .session_modes
-                .get(form.target_id.trim())
-                .map_or(&[], Vec::as_slice);
+            let modes: &[zaino_protocol::SessionSelectionOption] = match form.kind {
+                TriggerKind::Schedule => self
+                    .model
+                    .snapshot
+                    .assignments
+                    .get(form.role.trim())
+                    .and_then(|assignment| self.harness_modes.get(&assignment.harness))
+                    .map_or(&[], Vec::as_slice),
+                TriggerKind::Heartbeat | TriggerKind::PrWatch => self
+                    .model
+                    .session_modes
+                    .get(form.target_id.trim())
+                    .map_or(&[], Vec::as_slice),
+            };
             root = root.child(create_form::render_dialog(
                 form,
                 &self.model,

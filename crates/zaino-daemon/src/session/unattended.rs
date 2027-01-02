@@ -73,6 +73,11 @@ impl SessionRecord {
     }
 }
 
+/// A pending restore means that the Harness can differ from the shown mode.
+fn keeps_current_mode(is_target: bool, forced: bool, restore_pending: bool) -> bool {
+    is_target && !forced && !restore_pending
+}
+
 pub(super) type Denials = tokio::sync::mpsc::UnboundedSender<(Run, DenialReason)>;
 
 impl SessionManager {
@@ -237,6 +242,7 @@ impl SessionManager {
         let kind = SelectionKind::Mode;
         let (target, reports, config) = {
             let mut record = entry.record.lock().await;
+            let restore_pending = record.restore_mode.is_some();
             let user = record
                 .restore_mode
                 .clone()
@@ -267,7 +273,8 @@ impl SessionManager {
                     SessionError::SelectionNotAdvertised(kind.name()),
                 ));
             };
-            let keep_current = mode.current_id == target && forced.is_none() && run.is_some();
+            let keep_current = run.is_some()
+                && keeps_current_mode(mode.current_id == target, forced.is_some(), restore_pending);
             if run.is_some() {
                 if let Some(context) = &mut record.unattended {
                     context.required = Some(target.clone());
@@ -387,10 +394,24 @@ fn notify(record: &mut SessionRecord, notifications: &Notifier, message: &str) {
         session_id: record.dto.id.clone(),
         seq: record.dto.latest_seq + 1,
         kind: AttentionKind::Error,
+        schedule_request: None,
     };
     record.writes.outbox.push(JsonRpcNotification::new(
         NOTIFY_SESSION_ATTENTION,
         serde_json::json!(notice),
     ));
     warn_session(record, notifications, message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keeps_current_mode;
+
+    #[test]
+    fn a_pending_restore_forces_the_mode_switch() {
+        assert!(keeps_current_mode(true, false, false));
+        assert!(!keeps_current_mode(true, false, true));
+        assert!(!keeps_current_mode(true, true, false));
+        assert!(!keeps_current_mode(false, false, false));
+    }
 }

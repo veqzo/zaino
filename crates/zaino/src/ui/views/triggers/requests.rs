@@ -4,12 +4,12 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
+    Context, Div, InteractiveElement as _, ParentElement as _, ScrollAnchor, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use zaino_protocol::ScheduleRequest;
 
-use crate::model::triggers::{TriggersViewModel, escape_hidden_chars, format_request_time};
+use crate::model::triggers::{TriggersViewModel, format_request_time, visible_prompt};
 use crate::theme::{colors, layout, tabular_figures, unit};
 use crate::ui::components::{Button, button};
 
@@ -32,13 +32,16 @@ pub(crate) struct TriggerNotice {
 impl TriggersPage {
     pub(crate) fn reveal_target(&mut self, target: TriggerNoticeTarget, cx: &mut Context<Self>) {
         match target {
-            TriggerNoticeTarget::Trigger(key) => {
+            TriggerNoticeTarget::Trigger(ref key) => {
+                let key = key.clone();
+                self.reveal = Some(target);
                 self.model.expanded = Some(key.clone());
                 self.details_opened_at = Some(cx.background_executor().now());
                 self.load_history(key, cx);
                 cx.notify();
             }
             TriggerNoticeTarget::ScheduleRequest(_) => {
+                self.reveal = Some(target);
                 self.model.expanded = None;
                 self.reload(cx);
             }
@@ -48,98 +51,14 @@ impl TriggersPage {
 
 pub(super) const APPROVE_GUARD: Duration = Duration::from_millis(500);
 
-pub(super) fn notify_new_pauses(
-    model: &crate::model::triggers::TriggersViewModel,
-    prev: &crate::model::triggers::TriggersSnapshot,
-    now_secs: i64,
-    cx: &mut Context<TriggersPage>,
-) {
-    for hb in &model.snapshot.heartbeats {
-        let was_paused = prev
-            .heartbeats
-            .iter()
-            .find(|p| p.id == hb.id)
-            .and_then(|p| p.pause_reason.as_deref());
-        if hb.pause_reason.as_deref() != was_paused
-            && let Some(reason) = &hb.pause_reason
-            && reason != "manual"
-        {
-            let st =
-                crate::model::triggers::heartbeat_state(hb, None, now_secs, &model.client_timezone);
-            let msg = if crate::model::triggers::format::is_usage_limit_pause(reason) {
-                format!("Heartbeat paused: {}", st.text)
-            } else {
-                format!("Heartbeat stopped: {}", st.text)
-            };
-            cx.emit(TriggersEvent::Notify(TriggerNotice {
-                message: msg,
-                target: TriggerNoticeTarget::Trigger(crate::model::triggers::TriggerKey::new(
-                    crate::daemon_client::TriggerKind::Heartbeat,
-                    &hb.id,
-                )),
-            }));
-        }
-    }
-    for schedule in &model.snapshot.schedules {
-        let was_paused = prev
-            .schedules
-            .iter()
-            .find(|p| p.id == schedule.id)
-            .and_then(|p| p.pause_reason.as_deref());
-        if schedule.pause_reason.as_deref() != was_paused
-            && let Some(reason) = &schedule.pause_reason
-            && reason != "manual"
-        {
-            let st = crate::model::triggers::schedule_state(
-                schedule,
-                None,
-                now_secs,
-                &model.client_timezone,
-            );
-            let msg = if crate::model::triggers::format::is_usage_limit_pause(reason) {
-                format!("Schedule paused: {}", st.text)
-            } else {
-                format!("Schedule stopped: {}", st.text)
-            };
-            cx.emit(TriggersEvent::Notify(TriggerNotice {
-                message: msg,
-                target: TriggerNoticeTarget::Trigger(crate::model::triggers::TriggerKey::new(
-                    crate::daemon_client::TriggerKind::Schedule,
-                    &schedule.id,
-                )),
-            }));
-        }
-    }
-    for watch in &model.snapshot.pr_watches {
-        let was_paused = prev
-            .pr_watches
-            .iter()
-            .find(|p| p.id == watch.id)
-            .and_then(|p| p.pause_reason.as_deref());
-        if watch.pause_reason.as_deref() != was_paused
-            && let Some(reason) = &watch.pause_reason
-            && reason != "manual"
-        {
-            let st = crate::model::triggers::pr_watch_state(
-                watch,
-                None,
-                now_secs,
-                &model.client_timezone,
-            );
-            cx.emit(TriggersEvent::Notify(TriggerNotice {
-                message: format!("PR Watch stopped: {}", st.text),
-                target: TriggerNoticeTarget::Trigger(crate::model::triggers::TriggerKey::new(
-                    crate::daemon_client::TriggerKind::PrWatch,
-                    &watch.id,
-                )),
-            }));
-        }
-    }
-}
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Renders the request cards with their approval and reveal state"
+)]
 pub(super) fn render_waiting_section(
     model: &TriggersViewModel,
     shown_at: &std::collections::BTreeMap<String, (String, Instant)>,
+    mut anchor: Option<(&str, ScrollAnchor)>,
     changed_notice: Option<&str>,
     now: Instant,
     connected: bool,
@@ -150,7 +69,6 @@ pub(super) fn render_waiting_section(
         return None;
     }
     let count = model.snapshot.schedule_requests.len();
-    let cap_reached = model.schedule_cap_reached();
     let mut section = div()
         .debug_selector(|| "triggers-waiting-section".into())
         .flex()
@@ -183,17 +101,25 @@ pub(super) fn render_waiting_section(
             hash == &req.content_hash && now.duration_since(*seen) >= APPROVE_GUARD
         });
         let changed = changed_notice == Some(req.id.as_str());
-        section = section.child(render_request_card(
+        let card_anchor = anchor
+            .take_if(|(id, _)| *id == req.id)
+            .map(|(_, anchor)| anchor);
+        let card = render_request_card(
             req,
             model,
             is_first,
             guard_ready,
             changed,
-            cap_reached,
             connected,
             window,
             cx,
-        ));
+        );
+        section = section.child(
+            div()
+                .id(SharedString::from(format!("request-reveal-{}", req.id)))
+                .anchor_scroll(card_anchor)
+                .child(card),
+        );
     }
 
     Some(section)
@@ -210,7 +136,6 @@ fn render_request_card(
     is_first: bool,
     guard_ready: bool,
     changed: bool,
-    cap_reached: Option<u32>,
     connected: bool,
     window: &mut Window,
     cx: &mut Context<TriggersPage>,
@@ -220,17 +145,11 @@ fn render_request_card(
         req.config.timezone.as_deref(),
         &model.client_timezone,
     );
-    let (ws_name, _) = model.workspace_name(&req.config.workspace_id);
-    let archive_text = if req.config.auto_archive {
-        "archives when done"
-    } else {
-        "keeps the Workspace"
-    };
-    let meta = format!("{ws_name} · {} · {archive_text}", req.config.role);
+    let meta = model.request_summary(req);
     let (asker_name, asker_exists) = model.session_title(&req.requested_by);
-    let prompt_safe = escape_hidden_chars(&req.config.prompt);
+    let prompt_safe = visible_prompt(&req.config.prompt);
     let busy = model.busy_request.as_deref() == Some(req.id.as_str());
-    let approve_enabled = connected && !busy && guard_ready && cap_reached.is_none();
+    let approve_enabled = connected && !busy && guard_ready && req.cap_reached.is_none();
     let deny_enabled = connected && !busy;
 
     let asker_id = req.requested_by.clone();
@@ -303,7 +222,7 @@ fn render_request_card(
                     .child("This request changed. Read it again."),
             )
         })
-        .when_some(cap_reached, |el, cap| {
+        .when_some(req.cap_reached, |el, cap| {
             el.child(
                 div()
                     .debug_selector(|| "schedule-request-cap".into())

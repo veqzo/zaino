@@ -126,6 +126,9 @@ pub struct Heartbeat<T = HeartbeatCreate> {
     /// Most recent sanitized `gh` error for PR Watches, cleared on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<PrWatchError>,
+    /// Newest history entry, set for list responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<HeartbeatRun>,
 }
 
 /// Notification broadcast when a Heartbeat, Schedule, or PR Watch is created.
@@ -147,7 +150,7 @@ pub const NOTIFY_TRIGGER_RUN_ENDED: &str = "trigger.run_ended";
 /// Identity shared by trigger lifecycle notifications.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerCreatedNotification {
-    /// Trigger kind: `"heartbeat"`, `"schedule"`, or `"pr_watch"`.
+    /// Trigger kind: `"heartbeat"`, `"schedule"`, `"pr_watch"`, or `"schedule_request"`.
     pub kind: String,
     /// Daemon-assigned identifier.
     pub id: String,
@@ -248,6 +251,9 @@ pub struct ScheduleRequest {
     pub content_hash: String,
     /// Approval state (`"waiting_for_approval"`).
     pub state: String,
+    /// The active Schedule cap, set by `schedule.request.list` while it blocks an approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_reached: Option<u32>,
 }
 
 /// Parameters for `schedule.request.approve`.

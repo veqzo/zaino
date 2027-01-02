@@ -481,3 +481,30 @@ async fn cli_reports_protocol_version_mismatch() -> anyhow::Result<()> {
     assert!(!stdout.contains(token) && !stderr.contains(token));
     Ok(())
 }
+
+#[tokio::test]
+async fn list_output_escapes_bidi_and_c1_text() -> anyhow::Result<()> {
+    let (_clock, h, _ws, session) = heartbeats::fixture("echo").await?;
+    let session = session.as_str().context("session")?;
+    let prompt = "a\u{202e}b\u{9b}c\u{7f}😀";
+    let create = [
+        "heartbeat",
+        "create",
+        session,
+        "--cron",
+        "* * * * *",
+        "--prompt",
+        prompt,
+    ];
+    success(&h, &create).await?;
+    let output = cli(&h, &["heartbeat", "list"]).await?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(
+        text.trim_end().bytes().all(|b| (b' '..0x7f).contains(&b)),
+        "{text:?}"
+    );
+    let list: Value = serde_json::from_str(&text)?;
+    assert_eq!(list[0]["config"]["prompt"], prompt);
+    h.handle.shutdown().await;
+    Ok(())
+}

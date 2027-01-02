@@ -1,11 +1,14 @@
 //! Triggers page entity and rendering (`DESIGN.md` §18).
 
+mod actions;
+mod announce;
 mod create_form;
 mod details;
 mod header;
 mod motion;
 mod pickers;
 mod requests;
+mod row_menu;
 mod rows;
 
 use std::collections::BTreeMap;
@@ -16,17 +19,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use create_form::TriggersFocus;
 use gpui::{
     Context, Div, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    ScrollAnchor, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use crate::assets::FontFamilies;
-use crate::daemon_client::{DaemonClient, TriggerAction, TriggerKind};
-use crate::model::triggers::{
-    CreateTriggerForm, CreateTriggerRequest, PendingDelete, TriggerKey, TriggerRuleMode,
-    TriggersViewModel,
-};
+use crate::daemon_client::{DaemonClient, TriggerKind};
+use crate::model::triggers::{CreateTriggerForm, TriggerKey, TriggerRuleMode, TriggersViewModel};
 use crate::theme::{colors, unit};
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
@@ -49,7 +49,15 @@ pub(crate) struct TriggersPage {
     client_generation: u64,
     request_shown_at: BTreeMap<String, (String, Instant)>,
     changed_request_notice: Option<String>,
+    announced: announce::Announced,
+    scroll: ScrollHandle,
+    /// The target of a clicked notification, until it was drawn once.
+    reveal: Option<TriggerNoticeTarget>,
     pub(super) details_opened_at: Option<Instant>,
+    pub(super) details_closing: Option<(TriggerKey, Instant)>,
+    pub(crate) row_focus: BTreeMap<TriggerKey, gpui::FocusHandle>,
+    pub(super) pulses: BTreeMap<TriggerKey, gpui::Entity<crate::ui::sync_row::PulseRing>>,
+    pub(super) row_fades: BTreeMap<TriggerKey, (u64, Instant)>,
     pub(super) countdown_active: bool,
     fonts: FontFamilies,
     runtime: Arc<Runtime>,
@@ -66,7 +74,14 @@ impl TriggersPage {
             client_generation: 0,
             request_shown_at: BTreeMap::new(),
             changed_request_notice: None,
+            announced: announce::Announced::default(),
+            scroll: ScrollHandle::new(),
+            reveal: None,
             details_opened_at: None,
+            details_closing: None,
+            row_focus: BTreeMap::new(),
+            pulses: BTreeMap::new(),
+            row_fades: BTreeMap::new(),
             countdown_active: false,
             fonts,
             runtime,
@@ -74,16 +89,31 @@ impl TriggersPage {
     }
 
     /// Replaces the Daemon client, resets view state, and invalidates in-flight responses.
+    /// The loaded rows stay, so that a lost connection does not empty the page (§18.2).
     pub(crate) fn set_client(
         &mut self,
         client: Option<Arc<dyn DaemonClient>>,
+        daemon: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.client_generation = self.client_generation.wrapping_add(1);
+        let client_is_missing = client.is_none();
         self.client = client;
-        self.model = TriggersViewModel::new();
+        self.model = if client_is_missing {
+            let daemon = daemon.unwrap_or_else(|| "Daemon".to_owned());
+            std::mem::take(&mut self.model).disconnected(daemon)
+        } else {
+            TriggersViewModel::new()
+        };
         self.request_shown_at.clear();
         self.changed_request_notice = None;
+        if !client_is_missing {
+            self.details_opened_at = None;
+            self.details_closing = None;
+            self.row_focus.clear();
+            self.pulses.clear();
+            self.row_fades.clear();
+        }
         cx.emit(TriggersEvent::WaitingCountChanged);
         cx.notify();
     }
@@ -103,9 +133,11 @@ impl TriggersPage {
             cx,
             future,
             move |page, result, cx| {
-                let prev = page.model.snapshot.clone();
-                page.model.apply_load_result(generation, result);
-                requests::notify_new_pauses(&page.model, &prev, current_epoch_seconds(), cx);
+                if page.model.apply_load_result(generation, result) {
+                    for notice in page.announced.notices(&page.model, current_epoch_seconds()) {
+                        cx.emit(TriggersEvent::Notify(notice));
+                    }
+                }
                 page.sync_request_timers(cx);
                 cx.emit(TriggersEvent::WaitingCountChanged);
             },
@@ -131,12 +163,6 @@ impl TriggersPage {
         let mut needs_timer = false;
         for req in &self.model.snapshot.schedule_requests {
             let entry = self.request_shown_at.get(&req.id);
-            if entry.is_none() {
-                cx.emit(TriggersEvent::Notify(TriggerNotice {
-                    message: "Schedule needs approval".to_owned(),
-                    target: TriggerNoticeTarget::ScheduleRequest(req.id.clone()),
-                }));
-            }
             if entry.is_none_or(|(hash, _)| hash != &req.content_hash) {
                 self.request_shown_at
                     .insert(req.id.clone(), (req.content_hash.clone(), now));
@@ -254,6 +280,21 @@ impl TriggersPage {
         if let Some(form) = &mut self.model.create_form {
             form.rule_mode = mode;
             form.error = None;
+            form.error_field = None;
+            if mode == TriggerRuleMode::At
+                && crate::model::triggers::cron::parse_local_datetime(
+                    &form.rule_value,
+                    form.timezone.parse().unwrap_or(chrono_tz::Tz::UTC),
+                )
+                .is_none()
+            {
+                let tz = form.timezone.parse().unwrap_or(chrono_tz::Tz::UTC);
+                let next_hour = (current_epoch_seconds() / 3600 + 1) * 3600;
+                form.rule_value =
+                    crate::model::triggers::cron::format_local_datetime(next_hour, tz);
+            } else if mode == TriggerRuleMode::Cron {
+                form.sync_repeat_cron();
+            }
             cx.notify();
         }
     }
@@ -263,294 +304,6 @@ impl TriggersPage {
             form.auto_archive = !form.auto_archive;
             cx.notify();
         }
-    }
-
-    pub(crate) fn submit_create(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = self.model.create_form.as_mut() else {
-            return;
-        };
-        if form.submitting {
-            return;
-        }
-        let request = match form.build_request() {
-            Ok(request) => request,
-            Err(message) => {
-                form.error = Some(message);
-                cx.notify();
-                return;
-            }
-        };
-        let Some(client) = self.client.clone() else {
-            form.error = Some("Not connected to a Daemon.".to_owned());
-            cx.notify();
-            return;
-        };
-        let kind = form.kind;
-        let editing_id = form.editing_id.clone();
-        let is_edit = editing_id.is_some();
-        form.submitting = true;
-        form.error = None;
-        cx.notify();
-        let future = async move {
-            match (request, editing_id) {
-                (CreateTriggerRequest::Heartbeat(config), Some(id)) => client
-                    .heartbeat_update(zaino_protocol::TriggerUpdate { id, config })
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| err.to_string()),
-                (CreateTriggerRequest::Schedule(config), Some(id)) => client
-                    .schedule_update(zaino_protocol::TriggerUpdate { id, config })
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| err.to_string()),
-                (CreateTriggerRequest::PrWatch(config), Some(id)) => client
-                    .pr_watch_update(zaino_protocol::TriggerUpdate { id, config })
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| err.to_string()),
-                (CreateTriggerRequest::Heartbeat(params), None) => client
-                    .heartbeat_create(params)
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| err.to_string()),
-                (CreateTriggerRequest::Schedule(params), None) => client
-                    .schedule_create(params)
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| err.to_string()),
-                (CreateTriggerRequest::PrWatch(params), None) => client
-                    .pr_watch_create(params)
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| err.to_string()),
-            }
-        };
-        self.spawn_op(
-            cx,
-            future,
-            move |page, result, cx| match result {
-                Ok(()) => {
-                    page.model.create_form = None;
-                    page.model.action_error = None;
-                    let verb = if is_edit { "updated" } else { "created" };
-                    cx.emit(TriggersEvent::Toast {
-                        text: format!("{} {verb}.", kind.label()),
-                        is_error: false,
-                    });
-                    page.reload(cx);
-                }
-                Err(message) => {
-                    if let Some(form) = &mut page.model.create_form {
-                        form.submitting = false;
-                        form.error = Some(message.clone());
-                    }
-                    cx.emit(TriggersEvent::Toast {
-                        text: message,
-                        is_error: true,
-                    });
-                }
-            },
-            |page| {
-                if let Some(form) = &mut page.model.create_form {
-                    form.submitting = false;
-                    form.error = Some("Request was cancelled.".to_owned());
-                }
-            },
-        );
-    }
-
-    pub(crate) fn approve_request(
-        &mut self,
-        id: String,
-        content_hash: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let ready = self.request_shown_at.get(&id).is_some_and(|(hash, seen)| {
-            hash == &content_hash
-                && cx.background_executor().now().duration_since(*seen) >= requests::APPROVE_GUARD
-        });
-        if !ready || self.model.schedule_cap_reached().is_some() {
-            return;
-        }
-        self.model.busy_request = Some(id.clone());
-        self.model.request_error = None;
-        self.changed_request_notice = None;
-        cx.notify();
-        let req_id = id.clone();
-        let future = async move {
-            client
-                .schedule_request_approve(zaino_protocol::ScheduleRequestApprove {
-                    id: req_id,
-                    content_hash,
-                })
-                .await
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-        };
-        self.spawn_op(
-            cx,
-            future,
-            move |page, result, cx| {
-                if page.model.busy_request.as_deref() == Some(id.as_str()) {
-                    page.model.busy_request = None;
-                }
-                match result {
-                    Ok(()) => {
-                        cx.emit(TriggersEvent::Toast {
-                            text: "Schedule approved.".to_owned(),
-                            is_error: false,
-                        });
-                        page.reload(cx);
-                    }
-                    Err(message) => {
-                        if message.to_ascii_lowercase().contains("changed") {
-                            page.changed_request_notice = Some(id);
-                            page.reload(cx);
-                        } else {
-                            page.model.request_error = Some((id, message));
-                        }
-                    }
-                }
-            },
-            move |page| {
-                page.model.busy_request = None;
-            },
-        );
-    }
-
-    pub(crate) fn deny_request(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        self.model.busy_request = Some(id.clone());
-        self.model.request_error = None;
-        cx.notify();
-        let req_id = id.clone();
-        let future = async move {
-            client
-                .schedule_request_deny(req_id)
-                .await
-                .map_err(|err| err.to_string())
-        };
-        self.spawn_op(
-            cx,
-            future,
-            move |page, result, cx| {
-                if page.model.busy_request.as_deref() == Some(id.as_str()) {
-                    page.model.busy_request = None;
-                }
-                match result {
-                    Ok(()) => {
-                        cx.emit(TriggersEvent::Toast {
-                            text: "Schedule request denied.".to_owned(),
-                            is_error: false,
-                        });
-                        page.reload(cx);
-                    }
-                    Err(message) => {
-                        page.model.request_error = Some((id, message));
-                    }
-                }
-            },
-            move |page| {
-                page.model.busy_request = None;
-            },
-        );
-    }
-
-    pub(crate) fn run_action(
-        &mut self,
-        kind: TriggerKind,
-        id: String,
-        action: TriggerAction,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let key = TriggerKey::new(kind, id.clone());
-        self.model.busy = Some(key.clone());
-        self.model.action_error = None;
-        self.model.row_error = None;
-        if action == TriggerAction::Delete {
-            self.model.confirm_delete = None;
-        }
-        cx.notify();
-        let future = async move {
-            client
-                .trigger_action(kind, id, action)
-                .await
-                .map_err(|err| err.to_string())
-        };
-        let apply_key = key.clone();
-        self.spawn_op(
-            cx,
-            future,
-            move |page, result, cx| {
-                if page.model.busy.as_ref() == Some(&apply_key) {
-                    page.model.busy = None;
-                }
-                match result {
-                    Ok(()) => {
-                        if action == TriggerAction::Delete {
-                            page.model.histories.remove(&apply_key);
-                            if page.model.expanded.as_ref() == Some(&apply_key) {
-                                page.model.expanded = None;
-                            }
-                        }
-                        let verb = match action {
-                            TriggerAction::Pause => "paused",
-                            TriggerAction::Resume => "resumed",
-                            TriggerAction::Delete => "deleted",
-                        };
-                        cx.emit(TriggersEvent::Toast {
-                            text: format!("{} {verb}.", kind.label()),
-                            is_error: false,
-                        });
-                        page.reload(cx);
-                    }
-                    Err(message) => {
-                        page.model.row_error = Some((apply_key, message.clone()));
-                        cx.emit(TriggersEvent::Toast {
-                            text: message,
-                            is_error: true,
-                        });
-                    }
-                }
-            },
-            move |page| {
-                if page.model.busy.as_ref() == Some(&key) {
-                    page.model.busy = None;
-                }
-                page.model.row_error = Some((key, "Trigger action was cancelled.".to_owned()));
-            },
-        );
-    }
-
-    pub(crate) fn request_delete(
-        &mut self,
-        kind: TriggerKind,
-        id: String,
-        label: String,
-        running: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.model.confirm_delete = Some(PendingDelete {
-            kind,
-            id,
-            label,
-            running,
-        });
-        self.model.row_error = None;
-        cx.notify();
-    }
-
-    pub(crate) fn cancel_delete(&mut self, cx: &mut Context<Self>) {
-        self.model.confirm_delete = None;
-        cx.notify();
     }
 
     fn load_history(&mut self, key: TriggerKey, cx: &mut Context<Self>) {
@@ -672,9 +425,28 @@ impl Render for TriggersPage {
             column = column.child(error_line(format!("Could not load triggers: {error}")));
         }
 
+        let reveal = self
+            .reveal
+            .clone()
+            .map(|target| (target, ScrollAnchor::for_handle(self.scroll.clone())));
+        let mut request_anchor = None;
+        if let Some((TriggerNoticeTarget::ScheduleRequest(id), anchor)) = &reveal
+            && self
+                .model
+                .snapshot
+                .schedule_requests
+                .iter()
+                .any(|r| r.id == *id)
+        {
+            request_anchor = Some((id.as_str(), anchor.clone()));
+            self.reveal = None;
+            scroll_after_frame(anchor, window, cx);
+        }
+
         if let Some(waiting) = requests::render_waiting_section(
             &self.model,
             &self.request_shown_at,
+            request_anchor,
             self.changed_request_notice.as_deref(),
             now_instant,
             connected,
@@ -687,53 +459,15 @@ impl Render for TriggersPage {
         if self.model.is_empty() && self.model.load_error.is_none() {
             column = column.child(header::render_empty_state());
         } else {
-            motion::ensure_countdown_timer(&mut self.countdown_active, window, cx);
-            let animate = motion::should_animate(window, cx);
-            let (_, active) = motion::eased_progress(
-                self.details_opened_at,
+            column = self.render_groups(
+                column,
+                reveal.as_ref(),
                 now_instant,
-                motion::DETAILS_DURATION,
-                animate,
+                now_secs,
+                connected,
+                window,
+                cx,
             );
-            if active {
-                crate::ui::next_motion_frame(window);
-            }
-            let hb = rows::collect_heartbeat_items(&self.model, now_secs);
-            let sc = rows::collect_schedule_items(&self.model, now_secs);
-            let pw = rows::collect_pr_watch_items(&self.model, now_secs);
-            if let Some(sec) = rows::render_section(
-                TriggerKind::Heartbeat,
-                hb,
-                &self.model,
-                &self.fonts,
-                connected,
-                window,
-                cx,
-            ) {
-                column = column.child(sec);
-            }
-            if let Some(sec) = rows::render_section(
-                TriggerKind::Schedule,
-                sc,
-                &self.model,
-                &self.fonts,
-                connected,
-                window,
-                cx,
-            ) {
-                column = column.child(sec);
-            }
-            if let Some(sec) = rows::render_section(
-                TriggerKind::PrWatch,
-                pw,
-                &self.model,
-                &self.fonts,
-                connected,
-                window,
-                cx,
-            ) {
-                column = column.child(sec);
-            }
         }
 
         let mut root = div()
@@ -756,8 +490,9 @@ impl Render for TriggersPage {
                     }
                 }),
             )
-            .child(crate::ui::scrollbar::scrolled(
+            .child(crate::ui::scrollbar::scrolled_with(
                 "triggers-page-scroll",
+                self.scroll.clone(),
                 div()
                     .id("triggers-page-scroll")
                     .size_full()
@@ -766,6 +501,8 @@ impl Render for TriggersPage {
                     .py(unit(20.0))
                     .flex()
                     .justify_center()
+                    // A stretched column would end at the view and leave nothing to scroll.
+                    .items_start()
                     .child(column),
             ));
 
@@ -788,6 +525,107 @@ impl Render for TriggersPage {
 
         root
     }
+}
+
+impl TriggersPage {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Render helper shares frame timestamp, reveal anchor, and window context"
+    )]
+    fn render_groups(
+        &mut self,
+        mut column: Div,
+        reveal: Option<&(TriggerNoticeTarget, ScrollAnchor)>,
+        now_instant: Instant,
+        now_secs: i64,
+        connected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        motion::ensure_countdown_timer(&mut self.countdown_active, window, cx);
+        let animate = motion::should_animate(window, cx);
+        let (details_progress, details_active) = motion::eased_progress(
+            self.details_opened_at,
+            now_instant,
+            motion::DETAILS_DURATION,
+            animate,
+        );
+        let closing_state = self.details_closing.clone().and_then(|(k, started)| {
+            let (p, active) = motion::eased_progress(
+                Some(started),
+                now_instant,
+                motion::DETAILS_DURATION,
+                animate,
+            );
+            if active { Some((k, 1.0 - p)) } else { None }
+        });
+        if closing_state.is_none() {
+            self.details_closing = None;
+        }
+        let mut needs_frame = details_active || closing_state.is_some();
+        let mut hb = rows::collect_heartbeat_items(&self.model, now_secs);
+        let mut sc = rows::collect_schedule_items(&self.model, now_secs);
+        let mut pw = rows::collect_pr_watch_items(&self.model, now_secs);
+        if let Some((TriggerNoticeTarget::Trigger(key), anchor)) = reveal
+            && let Some(item) = hb
+                .iter_mut()
+                .chain(&mut sc)
+                .chain(&mut pw)
+                .find(|item| item.key == *key)
+        {
+            item.anchor = Some(anchor.clone());
+            self.reveal = None;
+            scroll_after_frame(anchor, window, cx);
+        }
+        let live_keys: std::collections::BTreeSet<TriggerKey> = hb
+            .iter()
+            .chain(&sc)
+            .chain(&pw)
+            .map(|i| i.key.clone())
+            .collect();
+        self.row_focus.retain(|k, _| live_keys.contains(k));
+        self.pulses.retain(|k, _| live_keys.contains(k));
+        self.row_fades.retain(|k, _| live_keys.contains(k));
+        let anim = rows::RowAnim {
+            now: now_instant,
+            animate,
+            details_progress,
+            closing: closing_state.as_ref(),
+        };
+        for (kind, items) in [
+            (TriggerKind::Heartbeat, hb),
+            (TriggerKind::Schedule, sc),
+            (TriggerKind::PrWatch, pw),
+        ] {
+            if let Some((sec, sec_active)) = rows::render_section(
+                kind,
+                items,
+                &self.model,
+                &self.fonts,
+                connected,
+                &mut self.row_focus,
+                &mut self.pulses,
+                &mut self.row_fades,
+                anim,
+                window,
+                cx,
+            ) {
+                needs_frame |= sec_active;
+                column = column.child(sec);
+            }
+        }
+        if needs_frame {
+            crate::ui::next_motion_frame(window);
+        }
+        column
+    }
+}
+
+/// Scrolls after this frame, when the anchored element has its place.
+fn scroll_after_frame(anchor: &ScrollAnchor, window: &mut Window, cx: &mut Context<TriggersPage>) {
+    anchor.scroll_to(window, cx);
+    let view = cx.entity_id();
+    window.on_next_frame(move |_, cx| cx.notify(view));
 }
 
 pub(super) fn error_line(text: String) -> Div {

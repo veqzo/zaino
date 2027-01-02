@@ -1,21 +1,23 @@
 //! View model for the Triggers page (`DESIGN.md` §18: Heartbeats, Schedules, and PR Watches).
 
+pub(crate) mod cron;
 pub(crate) mod format;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono_tz::Tz;
 use zaino_protocol::{
-    Heartbeat, HeartbeatCreate, HeartbeatRun, PrWatch, PrWatchCreate, Schedule, ScheduleCreate,
-    ScheduleRequest, TimeTrigger,
+    Heartbeat, HeartbeatCreate, HeartbeatRun, LineupAssignmentDto, PrWatch, PrWatchCreate,
+    Schedule, ScheduleCreate, ScheduleRequest, TimeTrigger,
 };
 
 use crate::daemon_client::{DaemonClient, DaemonClientError, TriggerKind};
 
+pub(crate) use self::cron::RepeatKind;
 pub(crate) use self::format::{
     COMMON_TIMEZONES, RunTone, TriggerDot, TriggerSortBucket, TriggerStateView,
-    detect_client_timezone, escape_hidden_chars, format_request_time, format_run,
-    format_trigger_time, heartbeat_state, pr_watch_state, pr_watch_time_text, schedule_state,
-    trigger_time_tooltip,
+    detect_client_timezone, format_request_time, format_run, format_trigger_time, heartbeat_state,
+    pr_watch_state, pr_watch_time_text, schedule_state, trigger_time_tooltip, visible_prompt,
 };
 
 /// Snapshot of all three trigger lists and pending Schedule requests from the Daemon.
@@ -25,6 +27,8 @@ pub(crate) struct TriggersSnapshot {
     pub(crate) schedules: Vec<Schedule>,
     pub(crate) pr_watches: Vec<PrWatch>,
     pub(crate) schedule_requests: Vec<ScheduleRequest>,
+    /// Role assignments of the active Lineup.
+    pub(crate) assignments: BTreeMap<String, LineupAssignmentDto>,
 }
 
 /// Identifies one trigger across all three kinds.
@@ -87,19 +91,25 @@ pub(crate) enum TriggerPicker {
     Workspace,
     Role,
     Repeat,
+    Weekday,
+    Mode,
 }
 
-/// Built-in Role options for the Schedule Role picker (§18.7, §4.6).
-pub(crate) const ROLE_PRESETS: [&str; 4] = ["planner", "implementer", "explorer", "reviewer"];
+/// Which field owns a dialog validation error (§18.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormErrorField {
+    Target,
+    Role,
+    Pr,
+    Prompt,
+    When,
+    MaxRuns,
+    Mode,
+    General,
+}
 
-/// Repeat preset `(label, cron)` entries for the trigger dialog (§18.7).
-pub(crate) const REPEAT_PRESETS: [(&str, &str); 5] = [
-    ("Every 15 min", "*/15 * * * *"),
-    ("Every hour", "0 * * * *"),
-    ("Daily at 02:00", "0 2 * * *"),
-    ("Weekdays at 02:00", "0 2 * * 1-5"),
-    ("Weekly (Mon 02:00)", "0 2 * * 1"),
-];
+/// Built-in Role options used only when the active Lineup has no roles yet (§18.7, §4.6).
+pub(crate) const ROLE_PRESETS: [&str; 4] = ["planner", "implementer", "explorer", "reviewer"];
 
 /// State of the create / edit trigger dialog (§18.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +130,10 @@ pub(crate) struct CreateTriggerForm {
     pub(crate) prompt: String,
     pub(crate) rule_mode: TriggerRuleMode,
     pub(crate) rule_value: String,
+    pub(crate) repeat_kind: RepeatKind,
+    pub(crate) repeat_interval: String,
+    pub(crate) repeat_time: String,
+    pub(crate) repeat_weekday: u8,
     pub(crate) timezone: String,
     pub(crate) zone_picker_open: bool,
     pub(crate) open_picker: Option<TriggerPicker>,
@@ -128,6 +142,7 @@ pub(crate) struct CreateTriggerForm {
     pub(crate) max_runs: String,
     pub(crate) auto_archive: bool,
     pub(crate) error: Option<String>,
+    pub(crate) error_field: Option<FormErrorField>,
     pub(crate) submitting: bool,
 }
 
@@ -144,7 +159,11 @@ impl CreateTriggerForm {
             pr_input: String::new(),
             prompt: String::new(),
             rule_mode: TriggerRuleMode::Cron,
-            rule_value: "0 * * * *".to_owned(),
+            rule_value: "0 */1 * * *".to_owned(),
+            repeat_kind: RepeatKind::EveryHours,
+            repeat_interval: "1".to_owned(),
+            repeat_time: "09:00".to_owned(),
+            repeat_weekday: 1,
             timezone,
             zone_picker_open: false,
             open_picker: None,
@@ -156,14 +175,27 @@ impl CreateTriggerForm {
             },
             auto_archive: true,
             error: None,
+            error_field: None,
             submitting: false,
         }
     }
 
     pub(crate) fn from_heartbeat(item: &Heartbeat, client_tz: &str) -> Self {
-        let (rule_mode, rule_value) = split_time_trigger(&item.config.trigger);
-        let custom_cron = rule_mode == TriggerRuleMode::Cron
-            && !REPEAT_PRESETS.iter().any(|(_, cron)| *cron == rule_value);
+        let tz_str = item
+            .config
+            .timezone
+            .clone()
+            .filter(|z| !z.trim().is_empty())
+            .unwrap_or_else(|| client_tz.to_owned());
+        let tz = tz_str.parse::<Tz>().unwrap_or(Tz::UTC);
+        let (rule_mode, rule_value) = split_time_trigger(&item.config.trigger, tz);
+        let (repeat_kind, repeat_interval, repeat_time, repeat_weekday) =
+            if rule_mode == TriggerRuleMode::Cron {
+                cron::infer_repeat_from_cron(&rule_value)
+            } else {
+                (RepeatKind::EveryHours, "1".into(), "09:00".into(), 1)
+            };
+        let custom_cron = repeat_kind == RepeatKind::Cron;
         Self {
             kind: TriggerKind::Heartbeat,
             editing_id: Some(item.id.clone()),
@@ -176,12 +208,11 @@ impl CreateTriggerForm {
             prompt: item.config.prompt.clone(),
             rule_mode,
             rule_value,
-            timezone: item
-                .config
-                .timezone
-                .clone()
-                .filter(|z| !z.trim().is_empty())
-                .unwrap_or_else(|| client_tz.to_owned()),
+            repeat_kind,
+            repeat_interval,
+            repeat_time,
+            repeat_weekday,
+            timezone: tz_str,
             zone_picker_open: false,
             open_picker: None,
             custom_cron,
@@ -189,14 +220,27 @@ impl CreateTriggerForm {
             max_runs: item.config.max_runs.to_string(),
             auto_archive: true,
             error: None,
+            error_field: None,
             submitting: false,
         }
     }
 
     pub(crate) fn from_schedule(item: &Schedule, client_tz: &str) -> Self {
-        let (rule_mode, rule_value) = split_time_trigger(&item.config.trigger);
-        let custom_cron = rule_mode == TriggerRuleMode::Cron
-            && !REPEAT_PRESETS.iter().any(|(_, cron)| *cron == rule_value);
+        let tz_str = item
+            .config
+            .timezone
+            .clone()
+            .filter(|z| !z.trim().is_empty())
+            .unwrap_or_else(|| client_tz.to_owned());
+        let tz = tz_str.parse::<Tz>().unwrap_or(Tz::UTC);
+        let (rule_mode, rule_value) = split_time_trigger(&item.config.trigger, tz);
+        let (repeat_kind, repeat_interval, repeat_time, repeat_weekday) =
+            if rule_mode == TriggerRuleMode::Cron {
+                cron::infer_repeat_from_cron(&rule_value)
+            } else {
+                (RepeatKind::EveryHours, "1".into(), "09:00".into(), 1)
+            };
+        let custom_cron = repeat_kind == RepeatKind::Cron;
         Self {
             kind: TriggerKind::Schedule,
             editing_id: Some(item.id.clone()),
@@ -209,12 +253,11 @@ impl CreateTriggerForm {
             prompt: item.config.prompt.clone(),
             rule_mode,
             rule_value,
-            timezone: item
-                .config
-                .timezone
-                .clone()
-                .filter(|z| !z.trim().is_empty())
-                .unwrap_or_else(|| client_tz.to_owned()),
+            repeat_kind,
+            repeat_interval,
+            repeat_time,
+            repeat_weekday,
+            timezone: tz_str,
             zone_picker_open: false,
             open_picker: None,
             custom_cron,
@@ -225,6 +268,7 @@ impl CreateTriggerForm {
                 .map_or_else(String::new, |n| n.to_string()),
             auto_archive: item.config.auto_archive,
             error: None,
+            error_field: None,
             submitting: false,
         }
     }
@@ -242,6 +286,10 @@ impl CreateTriggerForm {
             prompt: String::new(),
             rule_mode: TriggerRuleMode::Cron,
             rule_value: String::new(),
+            repeat_kind: RepeatKind::EveryHours,
+            repeat_interval: "1".into(),
+            repeat_time: "09:00".into(),
+            repeat_weekday: 1,
             timezone: client_tz.to_owned(),
             zone_picker_open: false,
             open_picker: None,
@@ -250,34 +298,74 @@ impl CreateTriggerForm {
             max_runs: item.config.max_runs.to_string(),
             auto_archive: true,
             error: None,
+            error_field: None,
             submitting: false,
         }
     }
 
-    /// Formats the dialog's `"Next:"` preview directly from the trigger rule (§18.7).
-    pub(crate) fn preview_when(&self, client_tz: &str) -> String {
-        match self.parse_time_trigger() {
-            Ok(trigger) => format_trigger_time(&trigger, Some(&self.timezone), client_tz, None).0,
-            Err(_) => "—".to_owned(),
+    /// Recomputes `rule_value` from the structured Repeat controls.
+    pub(crate) fn sync_repeat_cron(&mut self) {
+        self.custom_cron = self.repeat_kind == RepeatKind::Cron;
+        if self.repeat_kind != RepeatKind::Cron
+            && let Some(expr) = cron::build_repeat_cron(
+                self.repeat_kind,
+                &self.repeat_interval,
+                &self.repeat_time,
+                self.repeat_weekday,
+                &self.rule_value,
+            )
+        {
+            self.rule_value = expr;
         }
     }
 
+    /// Formats the dialog's `"Next:"` preview as the next run time (`Jan 15, 02:00`) (§18.7).
+    pub(crate) fn preview_when_at(&self, client_tz: &str, now_secs: i64) -> String {
+        let tz = self
+            .timezone
+            .parse::<Tz>()
+            .or_else(|_| client_tz.parse::<Tz>())
+            .unwrap_or(Tz::UTC);
+        match self.parse_time_trigger() {
+            Ok(TimeTrigger::At(ts)) => format::format_month_day_time(ts, tz),
+            Ok(TimeTrigger::Cron(expr)) => cron::next_cron_occurrence(&expr, tz, now_secs)
+                .map_or_else(
+                    || "—".to_owned(),
+                    |ts| format::format_month_day_time(ts, tz),
+                ),
+            Ok(TimeTrigger::OnUsageLimitReset) | Err(_) => "—".to_owned(),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn build_request(&self) -> Result<CreateTriggerRequest, String> {
+        self.build_request_with_repo(self.repo.trim())
+            .map_err(|(_, msg)| msg)
+    }
+
+    pub(crate) fn build_request_with_repo(
+        &self,
+        default_repo: &str,
+    ) -> Result<CreateTriggerRequest, (FormErrorField, String)> {
         let target = self.target_id.trim();
         let mode = (!self.mode.trim().is_empty()).then(|| self.mode.trim().to_owned());
-        zaino_protocol::heartbeat::validate_trigger_mode(mode.as_deref())?;
+        zaino_protocol::heartbeat::validate_trigger_mode(mode.as_deref())
+            .map_err(|msg| (FormErrorField::Mode, msg.to_owned()))?;
         let tz = (!self.timezone.trim().is_empty()).then(|| self.timezone.trim().to_owned());
         match self.kind {
             TriggerKind::Heartbeat => {
                 if target.is_empty() {
-                    return Err("Pick a Session.".to_owned());
+                    return Err((FormErrorField::Target, "Pick a Session.".to_owned()));
                 }
                 let prompt = self.prompt.trim();
                 if prompt.is_empty() {
-                    return Err("Enter a prompt.".to_owned());
+                    return Err((FormErrorField::Prompt, "Enter a prompt.".to_owned()));
                 }
-                let max_runs = parse_positive_u32(&self.max_runs, "maximum runs")?;
-                let trigger = self.parse_time_trigger()?;
+                let max_runs = parse_positive_u32(&self.max_runs, "maximum runs")
+                    .map_err(|msg| (FormErrorField::MaxRuns, msg))?;
+                let trigger = self
+                    .parse_time_trigger()
+                    .map_err(|msg| (FormErrorField::When, msg))?;
                 let timezone = if matches!(trigger, TimeTrigger::OnUsageLimitReset) {
                     None
                 } else {
@@ -294,22 +382,27 @@ impl CreateTriggerForm {
             }
             TriggerKind::Schedule => {
                 if target.is_empty() {
-                    return Err("Pick a Workspace.".to_owned());
+                    return Err((FormErrorField::Target, "Pick a Workspace.".to_owned()));
                 }
                 let role = self.role.trim();
                 if role.is_empty() {
-                    return Err("Pick a Role.".to_owned());
+                    return Err((FormErrorField::Role, "Pick a Role.".to_owned()));
                 }
                 let prompt = self.prompt.trim();
                 if prompt.is_empty() {
-                    return Err("Enter a prompt.".to_owned());
+                    return Err((FormErrorField::Prompt, "Enter a prompt.".to_owned()));
                 }
                 let max_runs = if self.max_runs.trim().is_empty() {
                     None
                 } else {
-                    Some(parse_positive_u32(&self.max_runs, "maximum runs")?)
+                    Some(
+                        parse_positive_u32(&self.max_runs, "maximum runs")
+                            .map_err(|msg| (FormErrorField::MaxRuns, msg))?,
+                    )
                 };
-                let trigger = self.parse_time_trigger()?;
+                let trigger = self
+                    .parse_time_trigger()
+                    .map_err(|msg| (FormErrorField::When, msg))?;
                 let timezone = if matches!(trigger, TimeTrigger::OnUsageLimitReset) {
                     None
                 } else {
@@ -328,10 +421,13 @@ impl CreateTriggerForm {
             }
             TriggerKind::PrWatch => {
                 if target.is_empty() {
-                    return Err("Pick a Session.".to_owned());
+                    return Err((FormErrorField::Target, "Pick a Session.".to_owned()));
                 }
-                let (repo, number) = self.resolve_pr_reference()?;
-                let max_runs = parse_positive_u32(&self.max_runs, "maximum runs")?;
+                let (repo, number) = self
+                    .resolve_pr_reference(default_repo)
+                    .map_err(|msg| (FormErrorField::Pr, msg))?;
+                let max_runs = parse_positive_u32(&self.max_runs, "maximum runs")
+                    .map_err(|msg| (FormErrorField::MaxRuns, msg))?;
                 Ok(CreateTriggerRequest::PrWatch(PrWatchCreate {
                     mode,
                     session_id: target.to_owned(),
@@ -343,12 +439,21 @@ impl CreateTriggerForm {
         }
     }
 
-    fn resolve_pr_reference(&self) -> Result<(String, u64), String> {
+    fn resolve_pr_reference(&self, default_repo: &str) -> Result<(String, u64), String> {
         let combined = self.pr_input.trim();
-        if !combined.is_empty()
-            && let Some((repo, num)) = parse_pr_reference(combined, self.repo.trim())
-        {
-            return Ok((repo, num));
+        if !combined.is_empty() {
+            let fallback = if is_valid_repo(default_repo) {
+                default_repo
+            } else {
+                self.repo.trim()
+            };
+            return parse_pr_reference(combined, fallback).ok_or_else(|| {
+                if combined.starts_with('#') && !is_valid_repo(fallback) {
+                    "Enter owner/repo#123 because this Session has no repository.".to_owned()
+                } else {
+                    "Enter a pull request as #123, owner/repo#123 or a GitHub URL.".to_owned()
+                }
+            });
         }
         let repo = self.repo.trim();
         if !is_valid_repo(repo) {
@@ -372,16 +477,16 @@ impl CreateTriggerForm {
                 if expr.split_whitespace().count() != 5 {
                     return Err("Cron expression must have 5 fields.".to_owned());
                 }
+                let tz = self.timezone.parse::<Tz>().unwrap_or(Tz::UTC);
+                if cron::next_cron_occurrence(expr, tz, 0).is_none() {
+                    return Err("Enter a valid 5-field cron expression.".to_owned());
+                }
                 Ok(TimeTrigger::Cron(expr.to_owned()))
             }
             TriggerRuleMode::At => {
-                let ts = self
-                    .rule_value
-                    .trim()
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| "Enter a valid Unix timestamp in seconds.".to_owned())?;
+                let tz = self.timezone.parse::<Tz>().unwrap_or(Tz::UTC);
+                let ts = cron::parse_local_datetime(&self.rule_value, tz)
+                    .ok_or_else(|| "Enter date and time as YYYY-MM-DD HH:MM.".to_owned())?;
                 Ok(TimeTrigger::At(ts))
             }
             TriggerRuleMode::OnUsageLimitReset => Ok(TimeTrigger::OnUsageLimitReset),
@@ -389,10 +494,10 @@ impl CreateTriggerForm {
     }
 }
 
-fn split_time_trigger(trigger: &TimeTrigger) -> (TriggerRuleMode, String) {
+fn split_time_trigger(trigger: &TimeTrigger, tz: Tz) -> (TriggerRuleMode, String) {
     match trigger {
         TimeTrigger::Cron(expr) => (TriggerRuleMode::Cron, expr.clone()),
-        TimeTrigger::At(ts) => (TriggerRuleMode::At, ts.to_string()),
+        TimeTrigger::At(ts) => (TriggerRuleMode::At, cron::format_local_datetime(*ts, tz)),
         TimeTrigger::OnUsageLimitReset => (TriggerRuleMode::OnUsageLimitReset, String::new()),
     }
 }
@@ -447,6 +552,8 @@ fn parse_positive_u32(raw: &str, label: &str) -> Result<u32, String> {
 pub(crate) struct TriggersViewModel {
     pub(crate) session_modes: BTreeMap<String, Vec<zaino_protocol::SessionSelectionOption>>,
     pub(crate) session_titles: BTreeMap<String, String>,
+    pub(crate) session_workspaces: BTreeMap<String, String>,
+    pub(crate) session_repos: BTreeMap<String, String>,
     pub(crate) workspace_names: BTreeMap<String, String>,
     pub(crate) client_timezone: String,
     pub(crate) daemon_tag: Option<String>,
@@ -469,7 +576,6 @@ pub(crate) struct TriggersViewModel {
     pub(crate) new_menu_open: bool,
     pub(crate) row_menu: Option<TriggerKey>,
     pub(crate) confirm_delete: Option<PendingDelete>,
-    pub(crate) schedule_cap: Option<u32>,
     load_generation: u64,
 }
 
@@ -484,6 +590,8 @@ impl TriggersViewModel {
         Self {
             session_modes: BTreeMap::new(),
             session_titles: BTreeMap::new(),
+            session_workspaces: BTreeMap::new(),
+            session_repos: BTreeMap::new(),
             workspace_names: BTreeMap::new(),
             client_timezone: detect_client_timezone(),
             daemon_tag: None,
@@ -506,9 +614,71 @@ impl TriggersViewModel {
             new_menu_open: false,
             row_menu: None,
             confirm_delete: None,
-            schedule_cap: None,
             load_generation: 0,
         }
+    }
+
+    /// Drops the view state of the lost connection and keeps what the rows show.
+    pub(crate) fn disconnected(self, daemon: String) -> Self {
+        Self {
+            snapshot: self.snapshot,
+            session_titles: self.session_titles,
+            session_workspaces: self.session_workspaces,
+            session_repos: self.session_repos,
+            workspace_names: self.workspace_names,
+            histories: self.histories,
+            daemon_tag: self.daemon_tag,
+            disconnected_daemon: Some(daemon),
+            load_generation: self.load_generation,
+            ..Self::new()
+        }
+    }
+
+    /// Derives the default `owner/repo` for a Session from its progress or existing PR watches.
+    pub(crate) fn session_repo(&self, session_id: &str) -> Option<&str> {
+        if let Some(repo) = self.session_repos.get(session_id)
+            && is_valid_repo(repo)
+        {
+            return Some(repo.as_str());
+        }
+        self.snapshot
+            .pr_watches
+            .iter()
+            .find(|w| w.config.session_id == session_id && is_valid_repo(&w.config.repo))
+            .map(|w| w.config.repo.as_str())
+    }
+
+    /// Everything besides time and prompt that approving `request` covers (§18.5).
+    pub(crate) fn request_summary(&self, request: &ScheduleRequest) -> String {
+        let (workspace, _) = self.workspace_name(&request.config.workspace_id);
+        let assignment = self
+            .snapshot
+            .assignments
+            .get(&request.config.role)
+            .map_or_else(
+                || "no Lineup assignment".to_owned(),
+                |assignment| {
+                    let harness = format::harness_display_name(&assignment.harness);
+                    match &assignment.model {
+                        Some(model) => format!("{harness} {model}"),
+                        None => harness.to_owned(),
+                    }
+                },
+            );
+        let runs = match request.config.max_runs {
+            Some(1) => "1 run".to_owned(),
+            Some(max) => format!("up to {max} runs"),
+            None => "no run limit".to_owned(),
+        };
+        let archive = if request.config.auto_archive {
+            "archives when done"
+        } else {
+            "keeps the Workspace"
+        };
+        format!(
+            "{workspace} · {} · {assignment} · {runs} · {archive}",
+            request.config.role
+        )
     }
 
     pub(crate) fn begin_load(&mut self) -> u64 {
@@ -518,22 +688,25 @@ impl TriggersViewModel {
         self.load_generation
     }
 
+    /// Returns whether a new snapshot is on screen. A late or failed reply shows nothing new.
     pub(crate) fn apply_load_result(
         &mut self,
         generation: u64,
         result: Result<TriggersSnapshot, String>,
-    ) {
+    ) -> bool {
         if generation != self.load_generation {
-            return;
+            return false;
         }
         self.loading = false;
         match result {
             Ok(snapshot) => {
                 self.snapshot = snapshot;
                 self.load_error = None;
+                true
             }
             Err(error) => {
                 self.load_error = Some(error);
+                false
             }
         }
     }
@@ -560,6 +733,13 @@ impl TriggersViewModel {
         }
     }
 
+    /// The title of the Session that created a trigger, when a Session did.
+    pub(crate) fn creator_title(&self, created_by: &str) -> Option<&str> {
+        let session_id = created_by.strip_prefix("mcp:").unwrap_or(created_by);
+        let (title, found) = self.session_title(session_id);
+        found.then_some(title)
+    }
+
     pub(crate) fn workspace_name(&self, workspace_id: &str) -> (&str, bool) {
         match self.workspace_names.get(workspace_id) {
             Some(name) if !name.trim().is_empty() => (name.as_str(), true),
@@ -568,38 +748,54 @@ impl TriggersViewModel {
     }
 
     pub(crate) fn latest_run(&self, key: &TriggerKey) -> Option<&HeartbeatRun> {
-        self.histories.get(key)?.last()
-    }
-
-    pub(crate) fn active_schedule_count(&self) -> usize {
-        self.snapshot
-            .schedules
-            .iter()
-            .filter(|s| s.pause_reason.is_none())
-            .count()
-    }
-
-    pub(crate) fn schedule_cap_reached(&self) -> Option<u32> {
-        let cap = self.schedule_cap?;
-        (self.active_schedule_count() >= cap as usize).then_some(cap)
+        let lists = &self.snapshot;
+        match key.kind {
+            TriggerKind::Heartbeat => find(&lists.heartbeats, &key.id)?.last_run.as_ref(),
+            TriggerKind::Schedule => find(&lists.schedules, &key.id)?.last_run.as_ref(),
+            TriggerKind::PrWatch => find(&lists.pr_watches, &key.id)?.last_run.as_ref(),
+        }
     }
 
     pub(crate) async fn fetch_all(
         client: &dyn DaemonClient,
     ) -> Result<TriggersSnapshot, DaemonClientError> {
-        let (heartbeats, schedules, pr_watches, schedule_requests) = tokio::try_join!(
-            client.heartbeat_list(),
-            client.schedule_list(),
-            client.pr_watch_list(),
-            client.schedule_request_list(),
-        )?;
+        let (lists, assignments) = tokio::join!(
+            async {
+                tokio::try_join!(
+                    client.heartbeat_list(),
+                    client.schedule_list(),
+                    client.pr_watch_list(),
+                    client.schedule_request_list(),
+                )
+            },
+            active_assignments(client),
+        );
+        let (heartbeats, schedules, pr_watches, schedule_requests) = lists?;
         Ok(TriggersSnapshot {
             heartbeats,
             schedules,
             pr_watches,
             schedule_requests,
+            assignments,
         })
     }
+}
+
+/// A Daemon that cannot list Lineups still lists its triggers.
+async fn active_assignments(client: &dyn DaemonClient) -> BTreeMap<String, LineupAssignmentDto> {
+    let Ok(mut result) = client.lineup_list().await else {
+        return BTreeMap::new();
+    };
+    let active = result.active_id.take();
+    result
+        .lineups
+        .into_iter()
+        .find(|lineup| Some(&lineup.id) == active.as_ref())
+        .map_or_default(|lineup| lineup.roles)
+}
+
+fn find<'a, T>(items: &'a [Heartbeat<T>], id: &str) -> Option<&'a Heartbeat<T>> {
+    items.iter().find(|item| item.id == id)
 }
 
 #[cfg(test)]
@@ -707,6 +903,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         };
         let form = CreateTriggerForm::from_heartbeat(&hb, "Europe/Berlin");
         assert_eq!(form.editing_id.as_deref(), Some("hb-7"));
@@ -724,5 +921,98 @@ mod tests {
             format::denial_reason_text(zaino_protocol::DenialReason::InteractivePermissionRequired),
             "Unattended turn denied interactive permission"
         );
+    }
+
+    #[test]
+    fn a_session_that_asked_for_a_schedule_is_named_as_its_creator() {
+        let mut model = TriggersViewModel::new();
+        model
+            .session_titles
+            .insert("sess-1".into(), "Night planner".into());
+        assert_eq!(model.creator_title("mcp:sess-1"), Some("Night planner"));
+        assert_eq!(model.creator_title("zaino-cli"), None);
+    }
+
+    #[test]
+    fn once_accepts_date_and_time_and_preview_shows_next_run() {
+        let mut form = CreateTriggerForm::new_with_timezone(
+            TriggerKind::Heartbeat,
+            "Europe/Berlin".to_owned(),
+        );
+        form.target_id = "sess-1".into();
+        form.prompt = "Check".into();
+        form.rule_mode = TriggerRuleMode::At;
+        form.rule_value = "2027-01-15 02:00".into();
+
+        assert_eq!(form.preview_when_at("UTC", 1_799_000_000), "Jan 15, 02:00");
+        let req = form.build_request().expect("valid once form");
+        let expected =
+            cron::parse_local_datetime("2027-01-15 02:00", "Europe/Berlin".parse().expect("tz"))
+                .expect("parse");
+        assert_eq!(
+            req,
+            CreateTriggerRequest::Heartbeat(HeartbeatCreate {
+                timezone: Some("Europe/Berlin".into()),
+                mode: None,
+                session_id: "sess-1".into(),
+                prompt: "Check".into(),
+                trigger: TimeTrigger::At(expected),
+                max_runs: 10,
+            })
+        );
+
+        // Raw Unix timestamp is rejected in favor of YYYY-MM-DD HH:MM.
+        form.rule_value = "1800000000".into();
+        let err = form
+            .build_request_with_repo("")
+            .expect_err("raw timestamp rejected");
+        assert_eq!(err.0, FormErrorField::When);
+    }
+
+    #[test]
+    fn pr_watch_derives_repo_for_hash_number_and_rejects_stale_edit() {
+        let mut form = CreateTriggerForm::new_with_timezone(TriggerKind::PrWatch, "UTC".to_owned());
+        form.target_id = "sess-1".into();
+        form.pr_input = "#535".into();
+
+        let req = form
+            .build_request_with_repo("veqzo/zaino")
+            .expect("derived repo");
+        assert_eq!(
+            req,
+            CreateTriggerRequest::PrWatch(PrWatchCreate {
+                mode: None,
+                session_id: "sess-1".into(),
+                repo: "veqzo/zaino".into(),
+                number: 535,
+                max_runs: 10,
+            })
+        );
+
+        // Editing an existing o/r#535 to bare "546" must fail instead of saving #535.
+        form.repo = "o/r".into();
+        form.pr_number = "535".into();
+        form.pr_input = "546".into();
+        let err = form
+            .build_request_with_repo("")
+            .expect_err("bare number rejected");
+        assert_eq!(err.0, FormErrorField::Pr);
+    }
+
+    #[test]
+    fn validation_reports_the_owning_field() {
+        let mut form =
+            CreateTriggerForm::new_with_timezone(TriggerKind::Heartbeat, "UTC".to_owned());
+        let err = form.build_request_with_repo("").expect_err("no session");
+        assert_eq!(err.0, FormErrorField::Target);
+
+        form.target_id = "sess-1".into();
+        let err = form.build_request_with_repo("").expect_err("no prompt");
+        assert_eq!(err.0, FormErrorField::Prompt);
+
+        form.prompt = "Hi".into();
+        form.max_runs = "0".into();
+        let err = form.build_request_with_repo("").expect_err("bad max_runs");
+        assert_eq!(err.0, FormErrorField::MaxRuns);
     }
 }

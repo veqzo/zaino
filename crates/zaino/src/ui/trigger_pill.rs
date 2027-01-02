@@ -17,6 +17,7 @@ use crate::theme::{colors, tabular_figures, unit};
 use crate::ui::components::icon;
 
 pub(crate) const POPOVER_WIDTH: f32 = 320.0;
+pub(crate) const NARROW_COMPOSER_WIDTH: f32 = 640.0;
 
 /// Summary displayed in the composer context row pill for one Session (§18.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +59,7 @@ pub(crate) fn session_trigger_rows(
         if hb.config.session_id != session_id {
             continue;
         }
-        let st = heartbeat_state(hb, None, now_secs, &model.client_timezone);
+        let st = heartbeat_state(hb, hb.last_run.as_ref(), now_secs, &model.client_timezone);
         if st.bucket == TriggerSortBucket::Complete {
             continue;
         }
@@ -87,7 +88,12 @@ pub(crate) fn session_trigger_rows(
         if watch.config.session_id != session_id {
             continue;
         }
-        let st = pr_watch_state(watch, None, now_secs, &model.client_timezone);
+        let st = pr_watch_state(
+            watch,
+            watch.last_run.as_ref(),
+            now_secs,
+            &model.client_timezone,
+        );
         if st.bucket == TriggerSortBucket::Complete {
             continue;
         }
@@ -257,46 +263,57 @@ pub(crate) fn summarize_session_triggers(
     now_secs: i64,
 ) -> Option<TriggerPillSummary> {
     let tz: Tz = model.client_timezone.parse().unwrap_or(Tz::UTC);
-    let mut entries: Vec<(Option<i64>, String, TriggerDot)> = Vec::new();
+    let mut entries: Vec<(bool, Option<i64>, String, TriggerDot)> = Vec::new();
 
     for hb in &model.snapshot.heartbeats {
         if hb.config.session_id != session_id {
             continue;
         }
-        let st = heartbeat_state(hb, None, now_secs, &model.client_timezone);
+        let st = heartbeat_state(hb, hb.last_run.as_ref(), now_secs, &model.client_timezone);
         if st.bucket == TriggerSortBucket::Complete {
             continue;
         }
         let label = hb
             .next_run
             .map_or_else(|| "reset".to_owned(), |ts| format_hh_mm(ts, tz));
-        entries.push((hb.next_run, label, st.dot));
+        entries.push((false, hb.next_run, label, st.dot));
     }
 
     for watch in &model.snapshot.pr_watches {
         if watch.config.session_id != session_id {
             continue;
         }
-        let st = pr_watch_state(watch, None, now_secs, &model.client_timezone);
+        let st = pr_watch_state(
+            watch,
+            watch.last_run.as_ref(),
+            now_secs,
+            &model.client_timezone,
+        );
         if st.bucket == TriggerSortBucket::Complete {
             continue;
         }
-        entries.push((watch.next_run, format!("#{}", watch.config.number), st.dot));
+        entries.push((
+            true,
+            watch.next_run,
+            format!("#{}", watch.config.number),
+            st.dot,
+        ));
     }
 
     if entries.is_empty() {
         return None;
     }
 
-    entries.sort_by_key(|(next, _, _)| next.unwrap_or(i64::MAX));
-    let dot = if entries.iter().any(|(_, _, d)| *d == TriggerDot::Danger) {
+    // PR Watch next_run is a 30 s poll timer, not a user wake-up; prefer Heartbeats.
+    entries.sort_by_key(|(is_pr_watch, next, _, _)| (*is_pr_watch, next.unwrap_or(i64::MAX)));
+    let dot = if entries.iter().any(|(_, _, _, d)| *d == TriggerDot::Danger) {
         TriggerDot::Danger
-    } else if entries.iter().any(|(_, _, d)| *d == TriggerDot::Warning) {
+    } else if entries.iter().any(|(_, _, _, d)| *d == TriggerDot::Warning) {
         TriggerDot::Warning
     } else {
         TriggerDot::None
     };
-    let label = entries[0].1.clone();
+    let label = entries[0].2.clone();
     let extra_count = entries.len().saturating_sub(1);
     Some(TriggerPillSummary {
         label,
@@ -305,18 +322,21 @@ pub(crate) fn summarize_session_triggers(
     })
 }
 
-/// Renders the 30px composer trigger pill (§18.6).
-pub(crate) fn render_trigger_pill(summary: &TriggerPillSummary) -> Stateful<Div> {
+/// Renders the 30px composer trigger pill, optionally collapsing to icon-only when space is short (§18.6).
+pub(crate) fn render_trigger_pill_compact(
+    summary: &TriggerPillSummary,
+    icon_only: bool,
+) -> Stateful<Div> {
     let dot_color = match summary.dot {
         TriggerDot::Danger => Some(colors::DANGER),
         TriggerDot::Warning => Some(colors::WARNING),
         _ => None,
     };
-    div()
+    let pill = div()
         .id("composer-trigger-pill")
         .debug_selector(|| "composer-trigger-pill".into())
         .h(unit(30.0))
-        .px(unit(10.0))
+        .px(unit(if icon_only { 8.0 } else { 10.0 }))
         .rounded(unit(9.0))
         .bg(colors::BG_INPUT.to_hsla())
         .border_1()
@@ -331,14 +351,20 @@ pub(crate) fn render_trigger_pill(summary: &TriggerPillSummary) -> Stateful<Div>
         .font_features(tabular_figures())
         .text_color(colors::TEXT_2.to_hsla())
         .child(icon(IconName::Triggers, colors::TEXT_3).size(unit(13.0)))
-        .child(summary.label.clone())
-        .when(summary.extra_count > 0, |el| {
+        .when(!icon_only, |el| {
             el.child(
                 div()
-                    .text_size(unit(11.0))
-                    .text_color(colors::TEXT_MUTED.to_hsla())
-                    .child(format!("+{}", summary.extra_count)),
+                    .debug_selector(|| "composer-trigger-pill-label".into())
+                    .child(summary.label.clone()),
             )
+            .when(summary.extra_count > 0, |el| {
+                el.child(
+                    div()
+                        .text_size(unit(11.0))
+                        .text_color(colors::TEXT_MUTED.to_hsla())
+                        .child(format!("+{}", summary.extra_count)),
+                )
+            })
         })
         .when_some(dot_color, |el, color| {
             el.child(
@@ -348,7 +374,19 @@ pub(crate) fn render_trigger_pill(summary: &TriggerPillSummary) -> Stateful<Div>
                     .rounded_full()
                     .bg(color.to_hsla()),
             )
-        })
+        });
+    if icon_only {
+        let tooltip = if summary.extra_count > 0 {
+            format!("{} +{}", summary.label, summary.extra_count)
+        } else {
+            summary.label.clone()
+        };
+        pill.tooltip(crate::ui::sync_row::sync_tooltip(SharedString::from(
+            tooltip,
+        )))
+    } else {
+        pill
+    }
 }
 
 #[cfg(test)]
@@ -380,6 +418,7 @@ mod tests {
             title: None,
             pr_state: None,
             last_error: None,
+            last_run: None,
         });
         model.snapshot.pr_watches.push(PrWatch {
             id: "2".into(),
@@ -398,6 +437,7 @@ mod tests {
             title: None,
             pr_state: Some(PrState::Open),
             last_error: None,
+            last_run: None,
         });
         model.snapshot.pr_watches.push(PrWatch {
             id: "3".into(),
@@ -416,6 +456,7 @@ mod tests {
             title: None,
             pr_state: Some(PrState::Merged),
             last_error: None,
+            last_run: None,
         });
 
         let summary = summarize_session_triggers(&model, "s1", 1_800_021_000).expect("pill");
@@ -423,5 +464,60 @@ mod tests {
         assert_eq!(summary.extra_count, 1);
         assert_eq!(summary.dot, TriggerDot::Warning);
         assert!(summarize_session_triggers(&model, "other", 1_800_021_000).is_none());
+    }
+
+    #[test]
+    fn pr_watch_poll_does_not_override_heartbeat_wake_up() {
+        let mut model = TriggersViewModel::new();
+        model.client_timezone = "UTC".to_owned();
+        model.snapshot.heartbeats.push(Heartbeat {
+            id: "hb-1".into(),
+            config: HeartbeatCreate {
+                timezone: Some("UTC".into()),
+                mode: None,
+                session_id: "s1".into(),
+                prompt: "Check".into(),
+                trigger: TimeTrigger::Cron("*/15 * * * *".into()),
+                max_runs: 10,
+            },
+            next_run: Some(1_800_021_900), // 14:05 UTC (15 min away)
+            runs: 0,
+            pause_reason: None,
+            usage_wait: None,
+            created_by: None,
+            title: None,
+            pr_state: None,
+            last_error: None,
+            last_run: None,
+        });
+        model.snapshot.pr_watches.push(PrWatch {
+            id: "pw-1".into(),
+            config: PrWatchCreate {
+                mode: None,
+                session_id: "s1".into(),
+                repo: "veqzo/zaino".into(),
+                number: 535,
+                max_runs: 10,
+            },
+            next_run: Some(1_800_021_030), // 30s poll — earlier than heartbeat!
+            runs: 0,
+            pause_reason: None,
+            usage_wait: None,
+            created_by: None,
+            title: None,
+            pr_state: Some(PrState::Open),
+            last_error: None,
+            last_run: None,
+        });
+
+        let summary = summarize_session_triggers(&model, "s1", 1_800_021_000).expect("pill");
+        assert_eq!(summary.label, "14:05");
+        assert_eq!(summary.extra_count, 1);
+
+        // When only a PR Watch is attached, the pill shows the PR number.
+        model.snapshot.heartbeats.clear();
+        let pr_only = summarize_session_triggers(&model, "s1", 1_800_021_000).expect("pr pill");
+        assert_eq!(pr_only.label, "#535");
+        assert_eq!(pr_only.extra_count, 0);
     }
 }

@@ -33,6 +33,7 @@ getrandom.workspace = true
 http.workspace = true
 http-body-util = "0.1"
 httpdate = "1"
+iana-time-zone = "0.1.65"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 memchr = "2"

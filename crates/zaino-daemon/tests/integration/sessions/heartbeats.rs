@@ -132,10 +132,13 @@ async fn trigger_updates_preserve_identity_and_history() -> anyhow::Result<()> {
         .await?["error"]
             .is_object()
     );
-    assert_eq!(
-        rpc(&mut ws, "heartbeat.list", json!({})).await?,
-        json!([changed])
-    );
+    // Only a list reply carries the latest run.
+    let mut listed = rpc(&mut ws, "heartbeat.list", json!({})).await?;
+    assert_eq!(listed[0]["last_run"], history[0]);
+    if let Some(item) = listed[0].as_object_mut() {
+        item.remove("last_run");
+    }
+    assert_eq!(listed, json!([changed]));
     let item = rpc(&mut ws, "schedule.create", schedule.clone()).await?;
     schedule["trigger"] = json!({"at":START+300});
     let changed = rpc(

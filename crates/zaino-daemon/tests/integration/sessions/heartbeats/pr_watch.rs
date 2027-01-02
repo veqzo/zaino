@@ -650,6 +650,78 @@ async fn crash_between_send_and_save_redelivers_and_preserves_unknown_fields() -
     Ok(())
 }
 
+#[tokio::test]
+async fn update_refuses_a_pr_that_create_would_refuse() -> anyhow::Result<()> {
+    let Some(dir) = reexec_with_gh(
+        "ZAINO_TEST_PR_UPDATE",
+        "sessions::heartbeats::pr_watch::update_refuses_a_pr_that_create_would_refuse",
+        &file_backed_gh("ZAINO_TEST_PR_UPDATE"),
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    std::fs::write(
+        dir.join("result"),
+        open_snapshot("Ship PR", &json!([]), &json!([])).to_string(),
+    )?;
+    let (_clock, h, mut ws, session) = fixture("echo").await?;
+    let mut config = json!({"session_id":session,"repo":"owner/repo","number":42,"max_runs":5});
+    let item = rpc(&mut ws, METHOD_PR_WATCH_CREATE, config.clone()).await?;
+    wait_poll(&mut ws, START + 30).await?;
+    let before = rpc(&mut ws, METHOD_PR_WATCH_LIST, json!({})).await?;
+    // The fake gh fails for every pull request but number 42.
+    config["number"] = json!(43);
+    let error = rpc_err(
+        &mut ws,
+        METHOD_PR_WATCH_UPDATE,
+        json!({"id":item["id"],"config":config}),
+    )
+    .await?;
+    assert!(
+        error["message"]
+            .as_str()
+            .context("message")?
+            .contains("Cannot watch PR"),
+        "{error}"
+    );
+    assert_eq!(rpc(&mut ws, METHOD_PR_WATCH_LIST, json!({})).await?, before);
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oversized_gh_reply_is_reported_as_too_large() -> anyhow::Result<()> {
+    let Some(dir) = reexec_with_gh(
+        "ZAINO_TEST_PR_HUGE",
+        "sessions::heartbeats::pr_watch::an_oversized_gh_reply_is_reported_as_too_large",
+        r#"#!/bin/sh
+cat "$ZAINO_TEST_PR_HUGE/huge" || exit 1
+"#,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    std::fs::write(dir.join("huge"), vec![b' '; 8 * 1024 * 1024])?;
+    let (_clock, h, mut ws, session) = fixture("echo").await?;
+    let error = rpc_err(
+        &mut ws,
+        METHOD_PR_WATCH_CREATE,
+        json!({"session_id":session,"repo":"owner/repo","number":42,"max_runs":5}),
+    )
+    .await?;
+    assert!(
+        error["message"]
+            .as_str()
+            .context("message")?
+            .contains("1 MiB"),
+        "{error}"
+    );
+    h.handle.shutdown().await;
+    Ok(())
+}
+
 async fn rpc_err(ws: &mut WsClient, method: &str, params: Value) -> anyhow::Result<Value> {
     let payload = json!({
         "jsonrpc": "2.0",

@@ -2,6 +2,9 @@ use super::{Entry, Method, Reply, Value, pr_watch};
 use super::{Error, Registry, Target, TimeTrigger, next_time};
 use serde::Serialize;
 use zaino_protocol::{Heartbeat, HeartbeatId};
+
+const MAX_NAME: usize = 256;
+const MAX_ZONE: usize = 64;
 pub(super) async fn load_registry(path: &std::path::Path, now: i64) -> anyhow::Result<Registry> {
     let mut registry: Registry = match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.is_file() => super::storage::decode(&tokio::fs::read(path).await?)?,
@@ -197,6 +200,30 @@ impl Target {
         }
     }
 
+    /// Applied to new values only: an older stored trigger must still load.
+    pub(super) fn check_field_sizes(&self) -> Result<(), Error> {
+        let (role, workspace) = match self {
+            Self::Schedule(c) => (c.role.as_str(), c.workspace_id.as_str()),
+            _ => ("", ""),
+        };
+        let cron = match self.trigger() {
+            Some(TimeTrigger::Cron(pattern)) => pattern.as_str(),
+            _ => "",
+        };
+        let fields = [
+            ("Role", role, MAX_NAME),
+            ("Workspace ID", workspace, MAX_NAME),
+            ("time zone", self.timezone().unwrap_or_default(), MAX_ZONE),
+            ("cron", cron, MAX_NAME),
+        ];
+        match fields.iter().find(|(_, value, limit)| value.len() > *limit) {
+            Some((name, _, limit)) => Err(Error::invalid_params(format!(
+                "Expected a {name} of at most {limit} bytes"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), Error> {
         self.validate_limit(1000)
     }
@@ -237,18 +264,35 @@ fn encode(value: impl Serialize) -> Reply {
     serde_json::to_value(value).map_err(|_| Error::internal_error("cannot encode Heartbeat"))
 }
 
+/// A list must stay within one frame, so long failure texts wait for the history.
+fn bounded(mut run: zaino_protocol::HeartbeatRun) -> zaino_protocol::HeartbeatRun {
+    const MAX_REASON_BYTES: usize = 1024;
+    if let Some(reason) = &mut run.failure_reason {
+        reason.truncate(reason.floor_char_boundary(MAX_REASON_BYTES));
+    }
+    run
+}
+
 impl Registry {
-    fn check_capacity(&self, running: &std::collections::HashSet<String>) -> Result<(), Error> {
-        if self
+    /// The active Schedule cap, when no further Schedule fits under it.
+    pub(super) fn reached_schedule_cap(
+        &self,
+        running: &std::collections::HashSet<String>,
+    ) -> Option<usize> {
+        let active = self
             .entries
             .iter()
             .filter(|e| {
                 e.item.config.schedule()
                     && (e.active() || e.paused_for.is_some() || running.contains(&e.item.id))
             })
-            .count()
-            >= self.limits.schedules()
-        {
+            .count();
+        let cap = self.limits.schedules();
+        (active >= cap).then_some(cap)
+    }
+
+    fn check_capacity(&self, running: &std::collections::HashSet<String>) -> Result<(), Error> {
+        if self.reached_schedule_cap(running).is_some() {
             return Err(Error::invalid_params("active Schedule cap reached"));
         }
         Ok(())
@@ -274,6 +318,7 @@ impl Registry {
         now: i64,
         running: &std::collections::HashSet<String>,
     ) -> Reply {
+        config.check_field_sizes()?;
         if config.schedule() {
             self.check_capacity(running)?;
         } else if self
@@ -314,6 +359,7 @@ impl Registry {
             title: initial_title,
             pr_state,
             last_error: None,
+            last_run: None,
         };
         let result = encode(&item)?;
         self.entries.push(Entry {
@@ -386,6 +432,7 @@ impl Registry {
         } else {
             1000
         })?;
+        config.check_field_sizes()?;
         if entry.item.pause_reason.as_deref() == Some("Session archived") {
             return Err(Error::invalid_params("Session archived"));
         }
@@ -417,7 +464,10 @@ impl Registry {
             }
             entry.watch = Some(pr_watch::State::default());
             entry.item.next_run = Some(now);
-            entry.item.title = None;
+            entry.item.title = match &config {
+                Target::Watch { initial_title, .. } => initial_title.clone(),
+                _ => None,
+            };
             entry.item.pr_state = Some(zaino_protocol::PrState::Open);
             entry.item.last_error = None;
         }
@@ -462,6 +512,7 @@ impl Registry {
                     .filter(|e| e.item.config.schedule() == schedule && e.watch.is_some() == watch)
                     .map(|entry| Heartbeat {
                         usage_wait: self.usage_wait(entry),
+                        last_run: entry.history.last().cloned().map(bounded),
                         ..entry.item.clone()
                     })
                     .collect::<Vec<_>>(),
@@ -502,12 +553,16 @@ impl Registry {
             Method::PrWatchResume | Method::ScheduleResume | Method::HeartbeatResume => {
                 if entry.item.runs >= entry.item.config.max_runs()
                     || (entry.item.next_run.is_none() && entry.reset_target.is_none())
-                    || entry.watch.as_ref().is_some_and(|w| w.ended.is_some())
+                    || entry.watch.as_ref().is_some_and(pr_watch::State::spent)
                 {
                     return Err(Error::invalid_params("trigger exhausted"));
                 }
                 entry.paused_for = None;
                 entry.item.pause_reason = None;
+                // An ended PR still has its last summary to deliver.
+                if entry.watch.as_ref().is_some_and(|w| w.ended.is_some()) {
+                    entry.item.next_run = Some(now);
+                }
                 if entry.item.next_run.is_some_and(|at| at <= now) {
                     entry.advance(now)?;
                 }

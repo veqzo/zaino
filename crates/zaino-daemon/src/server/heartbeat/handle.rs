@@ -51,8 +51,9 @@ impl Handle {
         params: Option<Value>,
     ) -> Reply {
         self.available()?;
-        let zaino_protocol::TriggerUpdate { id, config }: zaino_protocol::TriggerUpdate<Target> =
-            parse_required_params(params)?;
+        let zaino_protocol::TriggerUpdate { id, mut config }: zaino_protocol::TriggerUpdate<
+            Target,
+        > = parse_required_params(params)?;
         let reset = matches!(config.trigger(), Some(TimeTrigger::OnUsageLimitReset));
         let target = match (&config, method) {
             (Target::Schedule(c), Method::ScheduleUpdate) => {
@@ -82,7 +83,33 @@ impl Handle {
             }
             _ => return Err(Error::invalid_params("wrong trigger kind")),
         };
+        if method == Method::PrWatchUpdate {
+            self.check_new_pr(&id, &mut config).await?;
+        }
         self.send(Operation::Update(id, config, target)).await
+    }
+
+    /// A changed pull request must pass the checks of `create`.
+    async fn check_new_pr(&self, id: &str, target: &mut Target) -> Result<(), Error> {
+        let Target::Watch {
+            config,
+            initial_title,
+            ..
+        } = target
+        else {
+            return Ok(());
+        };
+        super::pr_watch::validate(config)?;
+        let watches = self.request(Method::PrWatchList, None).await?;
+        let unchanged = watches.as_array().into_iter().flatten().any(|watch| {
+            watch["id"] == id
+                && watch["config"]["repo"] == config.repo.as_str()
+                && watch["config"]["number"] == config.number
+        });
+        if !unchanged {
+            *initial_title = super::pr_watch::check_open(config).await?;
+        }
+        Ok(())
     }
 
     pub(in crate::server) async fn create_trigger(

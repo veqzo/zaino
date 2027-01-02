@@ -9,6 +9,7 @@ use super::ZainoShell;
 impl ZainoShell {
     pub(super) fn reload_triggers(&mut self, cx: &mut gpui::Context<Self>) {
         let session_modes = self.workspace_shell.model.session_modes();
+        let harness_modes = self.workspace_shell.model.harness_modes();
         let mut session_titles = std::collections::BTreeMap::new();
         let mut session_workspaces = std::collections::BTreeMap::new();
         let mut session_repos = std::collections::BTreeMap::new();
@@ -49,6 +50,7 @@ impl ZainoShell {
         });
         self.triggers.update(cx, |page, cx| {
             page.model.session_modes = session_modes;
+            page.harness_modes = harness_modes;
             page.model.session_titles = session_titles;
             page.model.session_workspaces = session_workspaces;
             page.model.session_repos = session_repos;
@@ -1718,5 +1720,174 @@ mod tests {
             .expect("set reduce motion");
         view.run_until_parked_with_frame();
         assert!(view.debug_bounds("trigger-pulse-1").is_none());
+    }
+
+    fn session_with_mode(
+        id: &str,
+        workspace_id: &str,
+        harness: &str,
+        archived: bool,
+        mode_id: &str,
+        mode_name: &str,
+    ) -> zaino_protocol::SessionDto {
+        zaino_protocol::SessionDto {
+            branch: None,
+            project: None,
+            supports_steer: false,
+            progress: None,
+            id: id.into(),
+            workspace_id: workspace_id.into(),
+            harness: harness.into(),
+            lineup_id: None,
+            role: None,
+            title: Some(id.into()),
+            model: None,
+            mode: Some(zaino_protocol::SessionSelection {
+                current_id: mode_id.into(),
+                current_name: Some(mode_name.into()),
+                available: vec![zaino_protocol::SessionSelectionOption {
+                    id: mode_id.into(),
+                    name: mode_name.into(),
+                    description: None,
+                }],
+            }),
+            state: zaino_protocol::SessionStateKind::Idle,
+            error: None,
+            read_only: false,
+            read_only_reason: None,
+            archived,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            latest_seq: 1,
+            policy_rules_unenforced: false,
+        }
+    }
+
+    #[gpui::test]
+    async fn schedule_create_and_edit_offer_role_harness_modes(app: &mut TestAppContext) {
+        let mock = Arc::new(MockDaemonClient::new());
+        sample_triggers(&mock);
+        mock.set_lineups(
+            zaino_protocol::LineupListResult {
+                machine: None,
+                active_id: Some("main".into()),
+                lineups: vec![zaino_protocol::LineupDto {
+                    id: "main".into(),
+                    name: "Main".into(),
+                    description: String::new(),
+                    fallback: None,
+                    thresholds: std::collections::BTreeMap::new(),
+                    roles: std::collections::BTreeMap::from([
+                        (
+                            "implementer".to_owned(),
+                            zaino_protocol::LineupAssignmentDto {
+                                harness: "alpha".into(),
+                                model: None,
+                            },
+                        ),
+                        (
+                            "reviewer".to_owned(),
+                            zaino_protocol::LineupAssignmentDto {
+                                harness: "beta".into(),
+                                model: None,
+                            },
+                        ),
+                    ]),
+                }],
+            },
+            None,
+        );
+        let ws = mock
+            .workspace_add(zaino_protocol::WorkspaceAddParams {
+                path: "/tmp/ws-1".into(),
+                confirmed_common_dir: None,
+            })
+            .await
+            .expect("add workspace")
+            .workspace;
+        let ws_id = ws.id.clone();
+        mock.set_sessions(vec![
+            // Live alpha session provides modes for the "implementer" role.
+            session_with_mode("sess-alpha", &ws_id, "alpha", false, "plan", "Plan"),
+            // Archived beta session still provides modes for the "reviewer" role.
+            session_with_mode("sess-beta", &ws_id, "beta", true, "full-auto", "Full auto"),
+        ]);
+        let (window, rt) = open_triggers_shell(app, mock.clone()).await;
+        wait_for(app, window, &rt, |m| {
+            m.snapshot.schedules.len() == 1 && m.snapshot.assignments.len() == 2
+        });
+        let snapshot = rt
+            .block_on(crate::model::workspaces::WorkspaceSnapshot::fetch(
+                &*mock,
+                &crate::model::workspaces::DaemonId::default(),
+            ))
+            .expect("fetch workspace snapshot");
+        window
+            .update(app, |shell, _, cx| {
+                shell.workspace_shell.model.apply(snapshot);
+                shell.reload_triggers(cx);
+            })
+            .expect("seed sessions");
+        wait_for(app, window, &rt, |m| !m.loading);
+
+        // New Schedule defaults to role "implementer" (alpha).
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_create(TriggerKind::Schedule, window, cx);
+                    if let Some(form) = &mut page.model.create_form {
+                        form.target_id = ws_id.clone();
+                        form.more_options_open = true;
+                    }
+                });
+            })
+            .expect("open new schedule");
+        app.run_until_parked_with_frame();
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        let picker = view
+            .debug_bounds("trigger-picker-mode")
+            .expect("mode picker");
+        view.simulate_click(picker.center(), gpui::Modifiers::default());
+        view.run_until_parked_with_frame();
+        let option = view
+            .debug_bounds("trigger-picker-mode-menu-opt-1")
+            .expect("new schedule mode choice");
+        view.simulate_click(option.center(), gpui::Modifiers::default());
+        drop(view);
+        wait_for(app, window, &rt, |m| {
+            m.create_form
+                .as_ref()
+                .is_some_and(|form| form.mode == "plan")
+        });
+
+        // Edit existing Schedule (role "reviewer" -> beta, from archived session).
+        window
+            .update(app, |shell, window, cx| {
+                shell.triggers.update(cx, |page, cx| {
+                    page.open_edit(&TriggerKey::new(TriggerKind::Schedule, "2"), window, cx);
+                    if let Some(form) = &mut page.model.create_form {
+                        form.role = "reviewer".into();
+                        form.more_options_open = true;
+                    }
+                });
+            })
+            .expect("open edit schedule");
+        app.run_until_parked_with_frame();
+        let mut view = VisualTestContext::from_window(window.into(), app);
+        let picker = view
+            .debug_bounds("trigger-picker-mode")
+            .expect("edit mode picker");
+        view.simulate_click(picker.center(), gpui::Modifiers::default());
+        view.run_until_parked_with_frame();
+        let option = view
+            .debug_bounds("trigger-picker-mode-menu-opt-1")
+            .expect("edit schedule mode choice");
+        view.simulate_click(option.center(), gpui::Modifiers::default());
+        drop(view);
+        wait_for(app, window, &rt, |m| {
+            m.create_form
+                .as_ref()
+                .is_some_and(|form| form.mode == "full-auto")
+        });
     }
 }

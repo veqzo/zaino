@@ -721,6 +721,12 @@ impl MockDaemonClient {
         self.shutdown_calls.load(Ordering::SeqCst)
     }
 
+    /// Replaces the mock Session list returned by `session.list`.
+    #[cfg(test)]
+    pub fn set_sessions(&self, sessions: Vec<SessionDto>) {
+        *self.sessions.lock().expect("mock lock") = sessions;
+    }
+
     /// Makes the next and later `session.create` calls fail with `message`.
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_session_create_error(&self, message: impl Into<String>) {

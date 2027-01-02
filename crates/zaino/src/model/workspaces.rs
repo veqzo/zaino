@@ -443,6 +443,26 @@ impl Workspaces {
             .collect()
     }
 
+    /// Available modes per Harness, preferring live Sessions over archived ones.
+    pub(crate) fn harness_modes(
+        &self,
+    ) -> BTreeMap<String, Vec<zaino_protocol::SessionSelectionOption>> {
+        let mut modes = BTreeMap::new();
+        for archived in [false, true] {
+            for session in self.snapshot.sessions.values() {
+                if session.archived != archived || modes.contains_key(&session.harness) {
+                    continue;
+                }
+                if let Some(mode) = session.mode.as_ref()
+                    && !mode.available.is_empty()
+                {
+                    modes.insert(session.harness.clone(), mode.available.clone());
+                }
+            }
+        }
+        modes
+    }
+
     pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
         self.session_record(id).filter(|session| !session.archived)
     }

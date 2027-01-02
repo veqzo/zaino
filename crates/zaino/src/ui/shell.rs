@@ -212,6 +212,7 @@ pub struct ZainoShell {
     sidebar_focus: SidebarFocus,
     packages: Entity<SkillPackagesPage>,
     triggers: Entity<triggers::TriggersPage>,
+    trigger_pill_open: bool,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,
@@ -308,8 +309,9 @@ impl ZainoShell {
     fn set_client(&mut self, client: Option<Arc<dyn DaemonClient>>, cx: &mut Context<Self>) {
         self.packages
             .update(cx, |p, _| p.client.clone_from(&client));
+        let daemon = self.daemon_label.clone();
         self.triggers
-            .update(cx, |p, cx| p.set_client(client.clone(), cx));
+            .update(cx, |p, cx| p.set_client(client.clone(), daemon, cx));
         self.client = client;
         if self.notices.activation.is_some() {
             self.report_focus();
@@ -369,11 +371,10 @@ impl ZainoShell {
         } else if self.state.route == NavRoute::Workspace {
             self.state.navigate(NavRoute::default());
         }
-        match self.state.route {
-            NavRoute::SkillPackages => self.reload_skill_packages(cx),
-            NavRoute::Triggers => self.reload_triggers(cx),
-            _ => {}
+        if self.state.route == NavRoute::SkillPackages {
+            self.reload_skill_packages(cx);
         }
+        self.reload_triggers(cx);
         if self.state.route == NavRoute::Lineups || self.usage.observed.is_some() {
             self.update_lineups(None, cx);
         }
@@ -432,7 +433,7 @@ impl ZainoShell {
                                 shell.reset_session_streams();
                                 shell.watch_selected_session(cx);
                                 shell.load_usage(None, cx);
-                                shell.reload_triggers_if_shown(cx);
+                                shell.reload_triggers(cx);
                             });
                             if updated.is_err() {
                                 break;
@@ -659,10 +660,19 @@ impl ZainoShell {
                     .read(cx)
                     .waiting_on_other_daemons(cx.entity_id(), cx)
             });
+        let triggers_waiting = self
+            .triggers
+            .read(cx)
+            .model
+            .snapshot
+            .schedule_requests
+            .len();
+        let triggers_hint = (triggers_waiting > 0).then(|| triggers_waiting.to_string());
         let model = SidebarModel {
             route: self.state.route,
             drift_hint: self.state.drift_hint(),
             update_hint: self.state.update_hint(),
+            triggers_hint,
             connected: self.connection.is_connected(),
             daemon_count: self.daemon_count,
             daemon_label: self.daemon_label.clone(),
@@ -1156,7 +1166,11 @@ impl ZainoShell {
         now: Instant,
     ) -> gpui::Div {
         let connection = (*self.connection).clone();
+        // Loaded trigger rows outlive the connection (`DESIGN.md` §18.2).
+        let keeps_triggers =
+            self.state.route == NavRoute::Triggers && !self.triggers.read(cx).model.is_empty();
         let content = match connection {
+            _ if keeps_triggers => cached_page(self.triggers.clone()),
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
                 .flex()
@@ -1423,15 +1437,7 @@ impl ZainoShell {
                 }));
         }
         // Keep shell shortcuts reachable at startup and after the focused control disappears.
-        if self.notices.activation.is_none() {
-            self.notices.active = window.is_window_active();
-            self.report_focus();
-            self.notices.activation =
-                Some(cx.observe_window_activation(window, |shell, window, _| {
-                    shell.notices.active = window.is_window_active();
-                    shell.report_focus();
-                }));
-        }
+        self.ensure_notice_activation(window, cx);
         if self.focus_lost.is_none() {
             self.focus_lost = Some(cx.on_focus_lost(window, |shell, window, cx| {
                 window.focus(&shell.root_focus, cx);

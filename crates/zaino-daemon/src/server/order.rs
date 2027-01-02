@@ -77,7 +77,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         Method::SessionCreate | Method::EffectiveCompute => {
             follows(vec![Lane::Store, Lane::Workspaces])
         }
-        Method::ScheduleCreate => Rule {
+        Method::ScheduleCreate | Method::ScheduleUpdate | Method::ScheduleRequestApprove => Rule {
             follows: vec![Lane::Store, Lane::Workspaces],
             changes: Some(Lane::Heartbeats),
             ..Rule::default()
@@ -85,8 +85,11 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         Method::SchedulePause
         | Method::ScheduleResume
         | Method::ScheduleDelete
+        | Method::ScheduleRequestDeny
         | Method::PrWatchCreate
         | Method::HeartbeatCreate
+        | Method::HeartbeatUpdate
+        | Method::PrWatchUpdate
         | Method::PrWatchPause
         | Method::HeartbeatPause
         | Method::PrWatchResume
@@ -95,6 +98,7 @@ fn rule(method: Method, params: Option<&Value>) -> Rule {
         | Method::HeartbeatDelete => changes(Lane::Heartbeats),
         Method::ScheduleList
         | Method::ScheduleHistory
+        | Method::ScheduleRequestList
         | Method::PrWatchList
         | Method::HeartbeatList
         | Method::PrWatchHistory

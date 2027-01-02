@@ -1,11 +1,14 @@
 use super::{Entry, Registry, UsageEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use zaino_protocol::heartbeat::UsageWait;
 
 const USAGE_PAUSE: &str = "Usage limit";
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(super) struct Exhaustion {
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
     windows: HashMap<String, Option<u64>>,
     anonymous: Option<u64>,
 }
@@ -44,6 +47,37 @@ impl Exhaustion {
 }
 
 impl Registry {
+    pub(super) fn usage_wait(&self, entry: &Entry) -> Option<UsageWait> {
+        let harness = if let Some(harness) = &entry.paused_for {
+            harness
+        } else {
+            let harness = entry.reset_target.as_ref()?;
+            if !entry.active() || entry.item.next_run.is_some() {
+                return None;
+            }
+            if !self.exhausted.get(harness).is_some_and(Exhaustion::waiting) {
+                return Some(UsageWait::Limit {
+                    harness: harness.clone(),
+                });
+            }
+            harness
+        };
+        let resets_at_epoch_seconds = self.exhausted.get(harness).and_then(|state| {
+            state
+                .windows
+                .values()
+                .copied()
+                .flatten()
+                .chain(state.anonymous)
+                .filter(|at| *at != 0)
+                .max()
+        });
+        Some(UsageWait::Reset {
+            harness: harness.clone(),
+            resets_at_epoch_seconds,
+        })
+    }
+
     pub(super) fn observe(&mut self, event: UsageEvent, now: i64) -> bool {
         match event {
             UsageEvent::Limited {

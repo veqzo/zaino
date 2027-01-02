@@ -19,7 +19,7 @@ fn commit(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn setup(
+pub(in crate::sessions) async fn setup(
     scenario: &str,
 ) -> anyhow::Result<(watch::Sender<i64>, SessionTestHarness, WsClient, Value)> {
     let (clock, _) = watch::channel(START);
@@ -191,7 +191,12 @@ async fn schedule_checks_current_lineup_before_creating_worktree() -> anyhow::Re
     )?;
     clock.send(START + 60)?;
     let runs = history(&mut ws, &item["id"], 1).await?;
-    assert_eq!(runs[0]["outcome"], "failed");
+    assert_eq!(runs[0]["outcome"], "failed", "{runs}");
+    assert_eq!(
+        runs[0]["failure_reason"], "Role not in the active Lineup",
+        "{runs}"
+    );
+    assert!(runs[0]["schedule"].is_null(), "{runs}");
     assert_eq!(
         rpc(&mut ws, METHOD_WORKSPACE_LIST, json!({})).await?["workspaces"]
             .as_array()
@@ -199,6 +204,90 @@ async fn schedule_checks_current_lineup_before_creating_worktree() -> anyhow::Re
             .len(),
         1
     );
+    // Restore the Role; the next tick must still run.
+    std::fs::write(
+        h.tmp.path().join(".zaino/lineups/team.toml"),
+        "[roles.Default]\nharness='fake'\n",
+    )?;
+    clock.send(START + 120)?;
+    let runs = history(&mut ws, &item["id"], 2).await?;
+    assert_eq!(runs[1]["outcome"], "submitted", "{runs}");
+    assert_eq!(runs[1]["schedule"]["archive"], "archived", "{runs}");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_records_workspace_creation_failure_reason() -> anyhow::Result<()> {
+    let (clock, h, mut ws, params) = setup("model_mode").await?;
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    // Remove the source repository so git worktree creation fails.
+    std::fs::remove_dir_all(h.tmp.path().join("source"))?;
+    clock.send(START + 60)?;
+    let runs = history(&mut ws, &item["id"], 1).await?;
+    assert_eq!(runs[0]["outcome"], "failed", "{runs}");
+    assert_eq!(
+        runs[0]["failure_reason"], "Workspace creation failed",
+        "{runs}"
+    );
+    assert!(runs[0]["schedule"].is_null(), "{runs}");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_records_session_start_failure_and_disk_state() -> anyhow::Result<()> {
+    let (clock, h, mut ws, params) = setup("exit_on_initialize").await?;
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    clock.send(START + 60)?;
+    let runs = history(&mut ws, &item["id"], 1).await?;
+    assert_eq!(runs[0]["outcome"], "failed", "{runs}");
+    assert_eq!(runs[0]["failure_reason"], "Session start failed", "{runs}");
+    assert!(runs[0]["schedule"]["workspace_id"].is_string(), "{runs}");
+    assert!(runs[0]["schedule"]["session_id"].is_null(), "{runs}");
+    assert_eq!(runs[0]["schedule"]["archive"], "archived", "{runs}");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_records_setup_approval_missing_reason() -> anyhow::Result<()> {
+    let (clock, h, mut ws, session) = usage_fixture(false).await?;
+    let root = h.tmp.path();
+    commit(&root.join("repo"))?;
+    std::fs::write(
+        root.join(".zaino/lineups/team.toml"),
+        "[roles.Default]\nharness='agy'\n",
+    )?;
+    rpc(&mut ws, "lineup.activate", json!({"id":"team"})).await?;
+    let source = rpc(&mut ws, METHOD_SESSION_GET, json!({"session_id":session})).await?;
+    let item = rpc(
+        &mut ws,
+        METHOD_SCHEDULE_CREATE,
+        json!({
+            "workspace_id": source["session"]["workspace_id"],
+            "role": "Default",
+            "trigger": {"cron": "* * * * *"},
+            "prompt": "audit"
+        }),
+    )
+    .await?;
+    // Add an unapproved stdio MCP server so Session setup refuses with Unapproved.
+    std::fs::create_dir_all(root.join(".zaino/mcp"))?;
+    std::fs::write(
+        root.join(".zaino/mcp/unapproved.toml"),
+        "command = \"echo\"\nargs = [\"hi\"]\n",
+    )?;
+    clock.send(START + 60)?;
+    let runs = history(&mut ws, &item["id"], 1).await?;
+    assert_eq!(runs[0]["outcome"], "failed", "{runs}");
+    assert_eq!(
+        runs[0]["failure_reason"], "setup approval missing",
+        "{runs}"
+    );
+    assert!(runs[0]["schedule"]["workspace_id"].is_string(), "{runs}");
+    assert!(runs[0]["schedule"]["session_id"].is_null(), "{runs}");
+    assert_eq!(runs[0]["schedule"]["archive"], "archived", "{runs}");
     h.handle.shutdown().await;
     Ok(())
 }
@@ -414,6 +503,178 @@ async fn schedule_timeout_cancels_active_run_and_records_it() -> anyhow::Result<
             .is_some_and(|m| m.contains("no running Harness")),
         "{stopped}"
     );
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_restart_during_run_recovers_pending_and_runs_archive_step() -> anyhow::Result<()>
+{
+    for dirty in [false, true] {
+        restart_during_schedule_run(dirty).await?;
+    }
+    Ok(())
+}
+
+fn write_pending_schedule_history(root: &Path, scheduled_at: i64) -> anyhow::Result<()> {
+    let hb_path = root.join("data/heartbeats.json");
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&hb_path)?)?;
+    stored["entries"][0]["history"][0] = json!({
+        "scheduled_at": scheduled_at,
+        "outcome": "pending"
+    });
+    stored["entries"][0]["item"]["runs"] = json!(1);
+    std::fs::write(&hb_path, serde_json::to_vec(&stored)?)?;
+    Ok(())
+}
+
+async fn assert_recovered_schedule_run(
+    ws: &mut WsClient,
+    schedule_id: &Value,
+    checkout_id: &str,
+    session_id: &Value,
+    checkout_path: &Path,
+    dirty: bool,
+) -> anyhow::Result<()> {
+    let runs = history(ws, schedule_id, 1).await?;
+    assert_eq!(runs.as_array().context("runs")?.len(), 1, "{runs}");
+    assert_eq!(runs[0]["scheduled_at"], START + 60, "{runs}");
+    assert_eq!(runs[0]["outcome"], "failed", "{runs}");
+    assert_eq!(
+        runs[0]["failure_reason"], "Daemon restarted during run",
+        "{runs}"
+    );
+    assert_eq!(runs[0]["schedule"]["workspace_id"], checkout_id, "{runs}");
+    assert_eq!(runs[0]["schedule"]["session_id"], *session_id, "{runs}");
+    let expected_archive = if dirty {
+        "uncommitted changes"
+    } else {
+        "archived"
+    };
+    assert_eq!(runs[0]["schedule"]["archive"], expected_archive, "{runs}");
+    if dirty {
+        assert_eq!(
+            std::fs::read(checkout_path.join("draft"))?,
+            b"preserve across restart"
+        );
+    } else {
+        assert!(!checkout_path.exists());
+    }
+    Ok(())
+}
+
+async fn restart_during_schedule_run(dirty: bool) -> anyhow::Result<()> {
+    let (clock, h, mut ws, params) = setup("hold_open").await?;
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    clock.send(START + 60)?;
+    let (event, _) = wait_for_event(&mut ws, |e| e["event"]["text"] == "holding open").await?;
+    let listed = rpc(&mut ws, METHOD_WORKSPACE_LIST, json!({})).await?;
+    let checkout = listed["workspaces"]
+        .as_array()
+        .context("list")?
+        .iter()
+        .find(|w| w["managed_worktree"] == true)
+        .context("worktree")?;
+    let checkout_id = checkout["id"].as_str().context("checkout id")?.to_owned();
+    let checkout_path = std::path::PathBuf::from(checkout["path"].as_str().context("path")?);
+    if dirty {
+        std::fs::write(checkout_path.join("draft"), "preserve across restart")?;
+    }
+    let before = rpc(&mut ws, METHOD_SCHEDULE_HISTORY, json!({"id":item["id"]})).await?;
+    assert_eq!(before[0]["outcome"], "pending", "{before}");
+
+    // Simulate a hard crash by persisting the mid-run pending state across shutdown.
+    drop(ws);
+    h.handle.shutdown().await;
+    write_pending_schedule_history(h.tmp.path(), START + 60)?;
+
+    // Restart at the same timestamp; the tick must not run twice.
+    let h = server(h.tmp, false, &clock).await?;
+    register_fake_harness(&h.handle, "model_mode", None, Vec::new());
+    let mut ws = h.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    assert_recovered_schedule_run(
+        &mut ws,
+        &item["id"],
+        &checkout_id,
+        &event["session_id"],
+        &checkout_path,
+        dirty,
+    )
+    .await?;
+    let listed = rpc(&mut ws, METHOD_SCHEDULE_LIST, json!({})).await?;
+    assert_eq!(listed[0]["runs"], 1, "{listed}");
+    assert_eq!(listed[0]["next_run"], START + 120, "{listed}");
+    h.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_optional_run_cap_completes_at_cap() -> anyhow::Result<()> {
+    let (clock, h, mut ws, mut params) = setup("echo").await?;
+    for bad in [0, 1001] {
+        let mut invalid = params.clone();
+        invalid["max_runs"] = json!(bad);
+        let err = send_rpc(
+            &mut ws,
+            90 + i64::from(bad),
+            METHOD_SCHEDULE_CREATE,
+            Some(invalid),
+        )
+        .await?;
+        assert_eq!(err["error"]["code"], INVALID_PARAMS, "{err}");
+    }
+    params["max_runs"] = json!(2);
+    let item = rpc(&mut ws, METHOD_SCHEDULE_CREATE, params).await?;
+    assert_eq!(item["config"]["max_runs"], 2, "{item}");
+
+    clock.send(START + 60)?;
+    let runs = history(&mut ws, &item["id"], 1).await?;
+    assert_eq!(runs[0]["outcome"], "submitted", "{runs}");
+    let listed = rpc(&mut ws, METHOD_SCHEDULE_LIST, json!({})).await?;
+    assert_eq!(listed[0]["runs"], 1, "{listed}");
+    assert!(listed[0]["pause_reason"].is_null(), "{listed}");
+
+    clock.send(START + 120)?;
+    let runs = history(&mut ws, &item["id"], 2).await?;
+    assert_eq!(runs[1]["outcome"], "submitted", "{runs}");
+    let listed = rpc(&mut ws, METHOD_SCHEDULE_LIST, json!({})).await?;
+    assert_eq!(listed[0]["runs"], 2, "{listed}");
+    assert_eq!(listed[0]["pause_reason"], "run cap reached", "{listed}");
+
+    clock.send(START + 180)?;
+    let resume = send_rpc(
+        &mut ws,
+        93,
+        METHOD_SCHEDULE_RESUME,
+        Some(json!({"id": item["id"]})),
+    )
+    .await?;
+    assert_eq!(resume["error"]["code"], INVALID_PARAMS, "{resume}");
+    // Updating max_runs below the run count is rejected by #520's update validation.
+    let mut lowered = item["config"].clone();
+    lowered["max_runs"] = json!(1);
+    let err = send_rpc(
+        &mut ws,
+        94,
+        METHOD_SCHEDULE_UPDATE,
+        Some(json!({"id": item["id"], "config": lowered})),
+    )
+    .await?;
+    assert_eq!(err["error"]["code"], INVALID_PARAMS, "{err}");
+    // Raising max_runs lets the Schedule be updated and resumed.
+    let mut raised = item["config"].clone();
+    raised["max_runs"] = json!(3);
+    let updated = rpc(
+        &mut ws,
+        METHOD_SCHEDULE_UPDATE,
+        json!({"id": item["id"], "config": raised}),
+    )
+    .await?;
+    assert_eq!(updated["config"]["max_runs"], 3, "{updated}");
+    let runs = rpc(&mut ws, METHOD_SCHEDULE_HISTORY, json!({"id": item["id"]})).await?;
+    assert_eq!(runs.as_array().context("runs")?.len(), 2, "{runs}");
     h.handle.shutdown().await;
     Ok(())
 }

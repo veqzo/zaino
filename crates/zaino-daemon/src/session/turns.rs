@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use zaino_protocol::{SessionDto, SessionEventKind, SessionStateKind};
 
 /// Time a cancelled turn has to end before the Daemon stops its Harness.
-const CANCEL_GRACE_TIME: Duration = Duration::from_secs(5);
+pub(super) const CANCEL_GRACE_TIME: Duration = Duration::from_secs(5);
 
 /// Updates in one append. A batch stays far below the notification channel.
 const MAX_BATCH: usize = 64;
@@ -27,7 +27,7 @@ fn cancel_permission_logged(reply: AcpReply, message: &str) {
 
 pub(super) async fn await_prompt<T>(
     prompt: impl Future<Output = T>,
-    cancel: Option<tokio_util::sync::CancellationToken>,
+    cancel: Option<Arc<tokio_util::sync::CancellationToken>>,
     manager: &std::sync::Weak<SessionManager>,
     entry: &Arc<SessionEntry>,
     turn_id: u64,
@@ -323,7 +323,7 @@ impl SessionManager {
                     &mut guard,
                     zaino_protocol::DenialReason::InteractivePermissionRequired,
                 );
-                cancel_permission_logged(reply, "failed to deny unattended permission");
+                super::permissions::deny_unattended(reply, &params);
                 continue;
             }
             if guard
@@ -429,7 +429,7 @@ impl SessionManager {
             return;
         }
         let mut catalog_changed = false;
-        if !guard.dto.archived {
+        if !guard.dto.archived && !change.applied.is_closed() {
             catalog_changed = self
                 .apply_selection_update(entry, &mut guard, change.update)
                 .await;

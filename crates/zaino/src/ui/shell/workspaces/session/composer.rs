@@ -461,12 +461,16 @@ impl ZainoShell {
         } else {
             None
         };
+        let icon_only = f32::from(window.viewport_size().width)
+            < crate::ui::trigger_pill::NARROW_COMPOSER_WIDTH;
+        let trigger_pill_el = self.trigger_pill_element(&session.id, icon_only, cx);
         div()
             .flex()
             .items_center()
             .gap(unit(8.0))
             .mb(unit(8.0))
             .children(self.branch_chip(session))
+            .children(trigger_pill_el)
             .children(pill)
             .children(self.diff_pill(cx))
     }

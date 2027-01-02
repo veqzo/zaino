@@ -6,6 +6,57 @@ use zaino_protocol::{
     SessionListParams, SessionStateKind,
 };
 
+pub(crate) struct ScheduleOutcome {
+    pub(crate) outcome: RunOutcome,
+    pub(crate) reason: Option<DenialReason>,
+    pub(crate) failure_reason: Option<String>,
+    pub(crate) schedule: Option<ScheduleResult>,
+    pub(crate) cancelled: bool,
+}
+
+impl ScheduleOutcome {
+    fn failed(reason: &str, cancelled: bool) -> Self {
+        Self {
+            outcome: RunOutcome::Failed,
+            reason: None,
+            failure_reason: (!cancelled).then(|| reason.to_owned()),
+            schedule: None,
+            cancelled,
+        }
+    }
+}
+
+fn classify_result(
+    result: Result<zaino_protocol::SessionDto, SessionError>,
+) -> (RunOutcome, Option<DenialReason>, Option<String>) {
+    match result {
+        Ok(_) => (RunOutcome::Submitted, None, None),
+        Err(SessionError::UnattendedRefused(reason)) => (RunOutcome::Refused, Some(reason), None),
+        Err(error) if is_setup_approval_missing(&error) => (
+            RunOutcome::Failed,
+            None,
+            Some("setup approval missing".to_owned()),
+        ),
+        Err(_) => (
+            RunOutcome::Failed,
+            None,
+            Some("Session start failed".to_owned()),
+        ),
+    }
+}
+
+fn is_setup_approval_missing(error: &SessionError) -> bool {
+    let SessionError::Config(err) = error else {
+        return false;
+    };
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<zaino_harness::SessionConfigError>(),
+            Some(zaino_harness::SessionConfigError::Unapproved(_))
+        ) || cause.is::<crate::workspace::script::ApprovalRequired>()
+    })
+}
+
 impl SessionManager {
     pub(crate) fn retained_limit(&self, id: &str) -> bool {
         let prefix = format!("schedule-{id}-");
@@ -34,22 +85,88 @@ impl SessionManager {
             .map(|s| s.assignment.harness)
     }
 
+    pub(crate) async fn recover_schedule_run(
+        &self,
+        source: &str,
+        auto_archive: bool,
+        schedule_id: &str,
+        scheduled_at: i64,
+    ) -> (Option<ScheduleResult>, Vec<String>) {
+        let branch = format!("schedule-{schedule_id}-{scheduled_at}");
+        let Ok(workspaces) = self.workspaces.list() else {
+            return (None, Vec::new());
+        };
+        let Some(workspace) = workspaces
+            .into_iter()
+            .find(|w| w.managed_worktree && w.name == branch)
+        else {
+            return (None, Vec::new());
+        };
+        let workspace_guard = self.workspaces.lifecycle.write().await;
+        let tree_guard = self.tree.lock().await;
+        let all_sessions = self
+            .list(SessionListParams {
+                workspace_id: Some(workspace.id.clone()),
+                include_archived: true,
+            })
+            .await
+            .ok();
+        let (session_id, tree) = match all_sessions {
+            Some(list) => {
+                let first_active = list.iter().find(|s| !s.archived).map(|s| s.id.clone());
+                let reported_id = first_active
+                    .clone()
+                    .or_else(|| list.first().map(|s| s.id.clone()));
+                let tree = match first_active {
+                    Some(id) => self.session_tree(&id).await,
+                    None => Vec::new(),
+                };
+                (reported_id, tree)
+            }
+            None => (None, Vec::new()),
+        };
+        let mut outcome = RunOutcome::Failed;
+        let archive = self
+            .decide_archive(
+                source,
+                &workspace.id,
+                &branch,
+                &tree,
+                auto_archive,
+                false,
+                &mut outcome,
+                None,
+                false,
+            )
+            .await;
+        let archived = if archive == "archived" {
+            tree
+        } else {
+            Vec::new()
+        };
+        drop(tree_guard);
+        drop(workspace_guard);
+        (
+            Some(ScheduleResult {
+                workspace_id: workspace.id,
+                session_id,
+                archive: archive.into(),
+            }),
+            archived,
+        )
+    }
+
     pub(crate) async fn run_schedule(
         self: &Arc<Self>,
         config: ScheduleCreate,
         run: Run,
         cancel: CancellationToken,
-    ) -> (
-        RunOutcome,
-        Option<DenialReason>,
-        Option<ScheduleResult>,
-        bool,
-    ) {
+    ) -> ScheduleOutcome {
         if cancel.is_cancelled() {
-            return (RunOutcome::Failed, None, None, true);
+            return ScheduleOutcome::failed("Session start failed", true);
         }
         let Some(_) = self.schedule_harness(&config).await else {
-            return (RunOutcome::Failed, None, None, false);
+            return ScheduleOutcome::failed("Role not in the active Lineup", false);
         };
         let branch = format!("schedule-{}-{}", run.heartbeat, run.scheduled_at);
         let paths = self.paths.clone();
@@ -70,7 +187,7 @@ impl SessionManager {
         })
         .await;
         let Ok(Ok(workspace)) = created else {
-            return (RunOutcome::Failed, None, None, cancel.is_cancelled());
+            return ScheduleOutcome::failed("Workspace creation failed", cancel.is_cancelled());
         };
         self.notifications.lists_changed();
         if cancel.is_cancelled() {
@@ -103,13 +220,15 @@ impl SessionManager {
         drop(lifecycle);
         let session_id = session.as_ref().ok().map(|s| s.id.clone());
         let result = match session {
-            Ok(session) => {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => Err(SessionError::StartCancelled),
-                    result = self.wake(&session.id, config.prompt, run) => result,
-                }
-            }
+            Ok(session) => self
+                .submit_wake(
+                    &session.id,
+                    config.prompt,
+                    run.wake_session(&session.id),
+                    Arc::new(cancel.clone()),
+                )
+                .await
+                .map(|(dto, _)| dto),
             Err(error) => Err(error),
         };
         self.finish_schedule(
@@ -137,17 +256,8 @@ impl SessionManager {
         session_id: Option<String>,
         result: Result<zaino_protocol::SessionDto, SessionError>,
         cancel: &CancellationToken,
-    ) -> (
-        RunOutcome,
-        Option<DenialReason>,
-        Option<ScheduleResult>,
-        bool,
-    ) {
-        let (mut outcome, mut reason) = match result {
-            Ok(_) => (RunOutcome::Submitted, None),
-            Err(SessionError::UnattendedRefused(reason)) => (RunOutcome::Refused, Some(reason)),
-            Err(_) => (RunOutcome::Failed, None),
-        };
+    ) -> ScheduleOutcome {
+        let (mut outcome, mut reason, mut failure_reason) = classify_result(result);
         let mut events = self.notifications.subscribe();
         let was_cancelled;
         let archive = loop {
@@ -195,6 +305,7 @@ impl SessionManager {
                 if stop_schedule_agent(entry).await && reason.is_none() {
                     outcome = RunOutcome::Refused;
                     reason = Some(DenialReason::InteractivePermissionRequired);
+                    failure_reason = None;
                 }
             }
             was_cancelled = cancelled;
@@ -208,19 +319,24 @@ impl SessionManager {
                     cancelled,
                     &mut outcome,
                     reason,
+                    true,
                 )
                 .await;
         };
-        (
+        if was_cancelled {
+            failure_reason = None;
+        }
+        ScheduleOutcome {
             outcome,
             reason,
-            Some(ScheduleResult {
+            failure_reason,
+            schedule: Some(ScheduleResult {
                 workspace_id,
                 session_id,
                 archive: archive.into(),
             }),
-            was_cancelled,
-        )
+            cancelled: was_cancelled,
+        }
     }
 
     #[expect(
@@ -237,6 +353,7 @@ impl SessionManager {
         cancelled: bool,
         outcome: &mut RunOutcome,
         reason: Option<DenialReason>,
+        lifecycles_locked: bool,
     ) -> &'static str {
         if cancelled && reason.is_none() {
             *outcome = RunOutcome::Failed;
@@ -250,7 +367,7 @@ impl SessionManager {
             }
         }
         match self
-            .archive_schedule(source, workspace_id, branch, tree)
+            .archive_schedule(source, workspace_id, branch, tree, lifecycles_locked)
             .await
         {
             Ok(()) => "archived",
@@ -264,6 +381,7 @@ impl SessionManager {
         id: &str,
         branch: &str,
         tree: &[String],
+        lifecycles_locked: bool,
     ) -> Result<(), &'static str> {
         let sessions = self
             .list(SessionListParams {
@@ -290,7 +408,7 @@ impl SessionManager {
         };
         check(false).await.map_err(|_| "archive check failed")??;
         if let Some(id) = tree.first() {
-            self.archive_tree(id, tree, true)
+            self.archive_tree_inner(id, tree, lifecycles_locked, lifecycles_locked)
                 .await
                 .map_err(|_| "Session archive failed")?;
         }

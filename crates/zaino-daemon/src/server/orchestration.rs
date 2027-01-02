@@ -144,9 +144,9 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             json!({"tools": super::display::tool_definitions()})
         }
         Some("tools/list") => json!({"tools": [
-            tool("create_heartbeat","Wake this Session. The first max_runs sets the Session tree budget (default 10) across replacements.",&["prompt","trigger"],&["max_runs"]),
+            heartbeat_tool(state.paths.programs().triggers.self_runs()),
             tool("delete_heartbeat","Delete this Session's self-Heartbeat.",&["id"],&[]),
-            tool("create_schedule","Request one-time user approval for a Schedule in this Workspace.",&["role","prompt","trigger"],&["auto_archive"]),
+            tool("create_schedule","Store a Schedule request for this Workspace waiting for user approval. Returns immediately without running the Schedule.",&["role","prompt","trigger"],&["auto_archive"]),
             tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
             tool("get_session","Read Session state and last completed result.",&["session_id"],&[]),
             tool("send_prompt","Send another prompt to a child Session.",&["session_id","prompt"],&[]),
@@ -216,6 +216,18 @@ fn rpc(body: &Value) -> Reply {
     response
 }
 
+fn heartbeat_tool(limit: u32) -> Value {
+    let mut definition = tool(
+        "create_heartbeat",
+        "Wake this Session. The first max_runs sets the Session tree budget across replacements.",
+        &["prompt", "trigger"],
+        &["max_runs"],
+    );
+    definition["inputSchema"]["properties"]["max_runs"] =
+        json!({"type":"integer","minimum":1,"maximum":limit,"default":limit.min(10)});
+    definition
+}
+
 fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> Value {
     let properties: serde_json::Map<String, Value> = required
         .iter()
@@ -225,8 +237,6 @@ fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> 
                 (*key).to_owned(),
                 if *key == "trigger" {
                     json!({"oneOf":[{"const":"on_usage_limit_reset"},{"type":"object","properties":{"at":{"type":"integer","description":"Unix seconds"}},"required":["at"],"additionalProperties":false},{"type":"object","properties":{"cron":{"type":"string","description":"Five fields in Daemon local time"}},"required":["cron"],"additionalProperties":false}]})
-                } else if *key == "max_runs" {
-                    json!({"type":"integer","minimum":1,"maximum":1000,"default":10})
                 } else if matches!(*key, "force" | "archive_workspace" | "auto_archive") {
                     json!({"type":"boolean"})
                 } else {
@@ -367,12 +377,11 @@ async fn check_tool_access(
 ) -> Result<(), String> {
     let args = &params["arguments"];
     if let Some(origin) = run
-        && (params["name"] == "create_schedule"
-            || (args["force"] == true
-                && matches!(
-                    params["name"].as_str(),
-                    Some("archive_workspace" | "archive_session")
-                )))
+        && args["force"] == true
+        && matches!(
+            params["name"].as_str(),
+            Some("archive_workspace" | "archive_session")
+        )
     {
         state.sessions.deny_tool(&caller.id, origin).await;
         return Err(UNATTENDED_DENIAL.into());
@@ -390,7 +399,6 @@ async fn trigger_tool(
     caller: &zaino_protocol::SessionDto,
     name: &str,
     args: &Value,
-    auth: &str,
 ) -> Result<Value, String> {
     if matches!(name, "create_heartbeat" | "create_schedule") && args.get("mode").is_some() {
         return Err("Only users can set the trigger mode".into());
@@ -399,27 +407,20 @@ async fn trigger_tool(
         "create_heartbeat" => {
             state
                 .heartbeats
-                .create_self(&state.sessions, caller, args.clone())
+                .create_self(
+                    state.paths.programs().triggers.self_runs(),
+                    &state.sessions,
+                    caller,
+                    args.clone(),
+                )
                 .await
         }
         "delete_heartbeat" => state.heartbeats.delete_self(&caller.id, args).await,
         "create_schedule" => {
-            let approved = state
-                .heartbeats
-                .request_schedule(&state.sessions, caller, args.clone())
-                .await?;
-            state
-                .sessions
-                .caller(auth)
-                .await
-                .ok_or("Session is no longer live")?;
+            let repo = scoped_workspace(state, caller, &json!({})).await?.path;
             state
                 .heartbeats
-                .schedule(
-                    &state.sessions,
-                    Some(approved),
-                    Some(format!("mcp:{}", caller.id)),
-                )
+                .request_schedule(caller, args.clone(), repo)
                 .await
         }
         _ => return Err("Unknown trigger tool".into()),
@@ -450,7 +451,7 @@ async fn execute(
     check_tool_access(state, caller, params, run.as_ref()).await?;
     Ok(match params["name"].as_str() {
         Some(name @ ("create_heartbeat" | "delete_heartbeat" | "create_schedule")) => {
-            return trigger_tool(state, caller, name, args, auth).await;
+            return trigger_tool(state, caller, name, args).await;
         }
         Some("archive_workspace") => {
             let parsed = serde_json::from_value(args.clone())

@@ -320,7 +320,7 @@ where
             role,
             probe_project_mcp,
         } => run_status_command(&dir, harness.0, role.as_deref(), probe_project_mcp, out),
-        Command::Trigger(command) => command.run(out).map_err(DaemonError::Trigger),
+        Command::Trigger(command) => command.run(out, err).map_err(DaemonError::Trigger),
         Command::Relay { command } => command.run(out, err),
         Command::Bridge => {
             let paths = DaemonPaths::resolve_from_env()?;

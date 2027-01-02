@@ -37,6 +37,7 @@ This design is binding for every view. A Client part that this file does not des
 | Plan and Step | pill above the composer |
 | Usage | Sidebar usage line |
 | Archive | Session context menu |
+| Heartbeats, Schedules and PR Watches | Triggers page; the pill above the composer for the Session on screen (§18) |
 
 ---
 
@@ -147,7 +148,7 @@ Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in so
 ## 4. Components
 
 ### 4.1 Sidebar (padding 12 10 10)
-- **Nav rows** 32px, radius 9: New session (⌘N), Search (⌘K), Agent config (hint "1 drift"), Skill packages (§15.1), Lineups. Each row starts with a 16px icon in the text colour (gap 8). Agent config (sliders), Skill packages (package) and Lineups (group of people) have their own icons and do not reuse a Role icon.
+- **Nav rows** 32px, radius 9: New session (⌘N), Search (⌘K), Agent config (hint "1 drift"), Skill packages (§15.1), Lineups, Triggers (§18). Each row starts with a 16px icon in the text colour (gap 8). Agent config (sliders), Skill packages (package) and Lineups (group of people) have their own icons and do not reuse a Role icon.
 - **"WORKSPACES · 2 DAEMONS"** label above a top divider.
 - **Workspace header** 36px: 22px icon tile (radius 7, letter 11/600) · name 13/600 with branch under it (mono 10) · tag ("vps", or session count when collapsed) · 12px chevron. Click toggles.
 - **Missing folder** (the folder was renamed, moved or deleted outside Zaino, or another repository is at the path): the name uses `text_muted`, and the note "Folder not found" (10px, `text_muted`) replaces the branch. Tooltip: the full path. The Sessions stay as they are. Nothing is archived or removed. A new Session or prompt fails with an error that names the path.
@@ -454,7 +455,7 @@ Overflow: scroll the tab strip horizontally and keep the active tab visible. (Th
 Closing the active tab selects its left neighbour. Closing a **diff** tab returns to its session tab if that is in the set.
 
 ### 9.3 Pages are not tabs
-Lineups, Agent config and Settings fill the main area under the tab bar. The tab strip stays visible, **no tab is active**, and the underline fades out (opacity 120ms). Clicking any tab returns to it. The sidebar nav item (or Settings row) shows the selected state.
+Lineups, Triggers, Agent config and Settings fill the main area under the tab bar. The tab strip stays visible, **no tab is active**, and the underline fades out (opacity 120ms). Clicking any tab returns to it. The sidebar nav item (or Settings row) shows the selected state.
 
 ### 9.4 Window
 Right panel is a fixed 272px, not resizable. The UI scale (§3) is the only zoom.
@@ -551,6 +552,9 @@ Opening and switching diff tabs is **instant**: no rise, no row animation. Only 
 | No Ticket | | pin "no Ticket" (§16.6) |
 | Remove pin | | only when the Session has a pin |
 | Refresh Ticket | | only with a Ticket binding and "Show GitHub Tickets" on |
+| *divider* | | |
+| Wake later… | | dialog for a new Heartbeat (§18.7) |
+| Watch pull request… | | dialog for a new PR Watch (§18.7) |
 
 ↑↓ moves, ↵ runs, Esc or outside click closes and returns focus to the row.
 
@@ -861,3 +865,141 @@ A finished image or Rich View appears with the "New message" rise of §5.2. Tabs
 `26` Sidebar · `27` Session · `28` opened work lines · `29` Markdown · `30` Rich View graph · `31` Rich View numbers · `32` image · `33` Search · `34` save bar · `35` restart bar · `36` Daemons · `37` Add Daemon.
 
 `26`–`29`, `33`, `34`, `36` and `37` are captures of the real Client. `30`–`32` and `35` come from a throwaway prototype, so some parts around the decided part are still old: the usage notice bar, the island at the top, the narrow composer, the "Default" and "implementer" buttons, and the placeholder Harness icons. This file applies there. `35` stays a prototype picture: no setting needs a Daemon restart, so the Client has no restart bar (§15.4).
+
+# Extension: Triggers
+
+Decision: [#528](https://github.com/veqzo/Zaino/issues/528). Glossary: **Heartbeat**, **Schedule**, **PR Watch**. Architecture: [ADR 0011](../adr/0011-unattended-runs-use-a-trigger-mode.md). There is no mockup. This text is the source. Use only the tokens and parts above.
+
+## 18. Heartbeats, Schedules and PR Watches
+
+"Triggers" is the name of the page for all three kinds. In all other text, use the name of the kind.
+
+### 18.1 Places
+
+| Fact | Its place |
+|---|---|
+| All triggers, their state and runs | Triggers page (§18.2) |
+| What wakes the Session on screen | pill above the composer (§18.6) |
+| A Schedule request that waits for the user | top of the Triggers page (§18.5) |
+
+The Sidebar nav row **Triggers** (clock icon) is after Lineups. Its hint is the number of waiting Schedule requests. Without one, it has no hint. A failed or paused trigger does not change the row.
+
+### 18.2 Triggers page (column max 900, padding 20×24, gap 12)
+1. **Header:** title "Triggers" (22/600) left. **New trigger** (primary) right opens a popover menu (§11 look) with Heartbeat, Schedule and PR Watch. There is no "Refresh" button: the Daemon reports each change.
+2. **Waiting for approval** (§18.5), only with a request.
+3. **Groups** Heartbeats, Schedules and PR Watches, in this order. Label as "WORKSPACES" (§4.1) with the count. A group without rows does not show. In a group, the order is: failed, active by next run, paused, complete.
+
+**Row** (44px, radius 9, `bg_hover` on hover):
+- 6px status dot.
+- Name (13/500, ellipsis). Heartbeat: Session title. Schedule: Workspace name · Role. PR Watch: `#535` and the PR title, or `owner/repo#535` while the title is unknown.
+- Under the name, the first line of the prompt (11.5px, `text_muted`, ellipsis). For a PR Watch, the Session title.
+- Trigger time (12px, `text_2`, §18.3).
+- State text at the right (12px, tabular, §18.4).
+- 28px "⋯" button on hover and keyboard focus.
+
+Never show an internal ID. When the Session or Workspace is gone, show "Session not found" or "Workspace not found" in `text_muted`. With more than one Daemon, the row has the Daemon tag of §4.1.
+
+**Row menu** ("⋯", right-click, Shift+F10 or the Menu key): Edit…, Pause or Resume, Open Session (not for a Schedule), divider, Delete….
+
+**Delete** replaces the row with one line: "Delete this Heartbeat and its history?" · **Cancel** · **Delete** (`danger` text). During a run, the text adds "The current run stops."
+
+**Empty state:** centred "No triggers yet." and "Wake a Session later, run a job on a schedule, or follow a pull request." (12px, `text_3`).
+
+**No connection:** the rows stay, at 50% opacity and without actions. One line at the top says "Not connected to <Daemon>."
+
+**Error of an action:** one `danger` line under its row, until the next action. A form keeps its input.
+
+### 18.3 Trigger time
+
+| Trigger | Row text |
+|---|---|
+| Every N minutes or hours | `every 15 min` |
+| Daily, on weekdays, weekly | `daily 02:00` · `weekdays 02:00` · `Mon 02:00` |
+| Other cron | the cron text (mono 11) |
+| One-shot | `once, Jan 15, 08:00` |
+| Usage limit reset | `when Claude Code resets` |
+| PR Watch | `follows reviews and checks` |
+
+Times use the time zone of the trigger. The row adds the zone only when it differs from the zone of the Client: `daily 02:00 Tokyo`. The tooltip always has the full zone and the cron text.
+
+### 18.4 State
+
+| State | Dot | Text at the right |
+|---|---|---|
+| Active | `success` | next run: `in 6 min`, later than one day: `Jan 15` |
+| Running | `success`, pulse as for a running Session | `Running` |
+| Waits for a reset, time known | `text_muted` | `resets 14:30` |
+| Waits for a reset, time unknown | `text_muted` | `waits for reset` |
+| Paused by the user | `text_muted` | `Paused` |
+| Paused by a Usage limit | `warning` | `Usage limit · 14:30`, or `Usage limit` |
+| Paused by an error | `danger` | the short reason: `gh not signed in` |
+| Last run failed or refused, still active | `danger` | `Failed` or `Refused`, then the next run |
+| Complete | none | `Done`, for a PR Watch `Merged` or `Closed` |
+
+A reason shows once: short in the row, full in the details. The next good run clears "Failed" and "Refused".
+
+**Details:** a click on the row opens them below it (left margin 18, `tree_line` as in §4.1). Only one row is open at a time.
+1. Full reason of an error and its recovery step, when there is one: "Sign in to gh on the Daemon host, then resume."
+2. Full prompt (12px, `text_2`, at most 6 lines, then "Show all").
+3. One muted line: mode, runs (`3 of 10 runs`), and "Created by <Session title>" when an agent created it.
+4. **Runs**, newest first, 28px each: time (mono 11) · result (12px) · reason (12px, `text_muted`). The first 10 show, then "Show more".
+
+| Result | Colour |
+|---|---|
+| Running, Done | `text_2` |
+| Skipped, Missed, Cancelled | `text_muted` |
+| Failed, Refused | `danger` |
+
+Reasons are short sentences: "The Session was busy.", "The Daemon was off.", "A permission request was denied.", "The setup script needs approval.". When a Schedule kept its Workspace, the run says why: "Workspace kept: uncommitted changes."
+
+A click on a run opens its Session when that Session exists. Other runs have no hover effect.
+
+### 18.5 Schedule request
+One card for each request under the label "WAITING FOR APPROVAL" (`bg_card`, border `#4b4480` as the permission card, radius 16, padding 14×16):
+- Time with its full zone: "Daily at 02:00 (Europe/Berlin)" (13/600).
+- Workspace · Role · Harness and model of the active Lineup · "archives when done" or "keeps the Workspace" (12px, `text_2`).
+- The full prompt. More than 12 lines scroll inside the card. Hidden characters show as escapes, as in §4.13.
+- "Asked by <Session title>" (12px, `text_muted`). A click opens the Session.
+- **Deny** (bordered) · **Approve** (primary).
+
+While a request shows, only the first card has a primary button, and **New trigger** is bordered. After the content of a card changes, **Approve** stays inactive for 500 ms, as in §4.13. If the request changed since the card was shown, the Daemon refuses the approval. The card then shows the new content and the line "This request changed. Read it again."
+
+A request never opens the Session island, because no agent is blocked. When the Schedule cap is reached, the card shows "10 of 10 Schedules are active. Pause one first." and **Approve** is disabled.
+
+### 18.6 Session view
+**Pill** in the context row of §4.5, before the plan pill of §16.3: 30px chip, same look, clock icon and `14:05` (next wake-up) or `#535` (PR Watch). With more than one trigger it shows the next wake-up and `+1`. It shows a `danger` or `warning` dot for the states of §18.4. The pill shows only when the Session has a trigger that is not complete. When space is short, it keeps only the icon.
+
+A click opens a popover (320px, look of §11) above the pill: one row for each trigger as in §18.2, with Pause or Resume and "Open in Triggers".
+
+**Session context menu** (§11), as the last group: **Wake later…** and **Watch pull request…**. Both open the dialog of §18.7 with the Session already set.
+
+### 18.7 Create and edit dialog
+Dialog look of §4.12, 460px, no hold button. Title: "New Heartbeat", "New Schedule", "New PR Watch", or "Edit …". One primary button: **Create** or **Save**.
+
+| Field | Heartbeat | Schedule | PR Watch |
+|---|---|---|---|
+| Session | picker, by title and Workspace | – | picker |
+| Workspace and Role | – | two pickers | – |
+| Pull request | – | – | `#535`, `owner/repo#535` or URL |
+| Prompt | yes | yes | – |
+| When | yes | yes | – |
+| Maximum runs | 10 | no limit | 10 |
+| After a run | – | switch "Archive when done", on | – |
+| Mode | yes | yes | yes |
+
+- **When** is a segmented control: **Once** (date and time), **Repeat** (every N minutes or hours, daily, weekdays, weekly, or "Cron…") and **After limit reset**. Under it, one muted line shows the result: "Next: Jan 15, 02:00, Europe/Berlin". The zone is a link that opens the zone picker. It starts with the zone of the Client.
+- **Maximum runs** and **Mode** are in a closed part "More options". Mode is a picker with the modes of the Harness. Its first entry is "Ask mode (default)", or "Current mode of the Session (default)" for a Harness without an asking mode.
+- One muted line above the buttons: "Nobody can answer a permission request during a run. The Daemon denies it." There is no warning box on the page.
+- Errors show as one `danger` line under their field.
+
+### 18.8 Notifications
+A desktop notification comes for a new Schedule request ("Schedule needs approval"), a pause by a Usage limit ("Heartbeat paused until 14:30") and a pause by an error ("PR Watch stopped: gh not signed in"). One event gives one notification. A click opens the Triggers page with that row or request in view. Skipped and missed runs give no notification.
+
+### 18.9 Motion
+- Details open and close: as "Sidebar group collapse" in §5.2.
+- New, changed or removed rows: opacity 120ms. Rows do not slide to a new place.
+- The countdown changes once per minute, and only while the page is visible. An idle page requests no frames.
+- Reduce motion: jump to the end state, no pulse.
+
+### 18.10 Structure
+`src/model/triggers.rs` (pure view model: order, time text, state text), `src/ui/views/triggers/`, `src/ui/components/trigger_pill.rs`. Done means: each row of the §18.3 and §18.4 tables has a unit test, and the page, the details, a request, the dialog and the empty state have headless pictures.

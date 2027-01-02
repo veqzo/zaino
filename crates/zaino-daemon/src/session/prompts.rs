@@ -40,7 +40,7 @@ pub(super) enum PromptSource {
 }
 
 impl PromptSource {
-    fn run(&self) -> Option<&super::Run> {
+    pub(super) fn run(&self) -> Option<&super::Run> {
         match self {
             PromptSource::Wake(run) => Some(run),
             PromptSource::Parent(run) | PromptSource::Child { run, .. } => run.as_ref(),
@@ -166,7 +166,7 @@ impl PromptCompletion {
     ) {
         let Self { turn_id, forward } = self;
         let _lifecycle = entry_bg.lifecycle.lock().await;
-        SessionManager::restore_after_turn(entry_bg, turn_id).await;
+        SessionManager::restore_mode(entry_bg, Some(turn_id), notifications).await;
         let mut guard = entry_bg.record.lock().await;
         if guard.dto.archived
             || guard.dto.state == SessionStateKind::Error
@@ -460,7 +460,7 @@ impl SessionManager {
         session_id: &str,
         text: String,
         source: PromptSource,
-        cancel: Option<tokio_util::sync::CancellationToken>,
+        cancel: Option<Arc<tokio_util::sync::CancellationToken>>,
     ) -> Result<(SessionDto, Option<tokio::task::JoinHandle<bool>>), SessionError> {
         let entry = self.lookup(session_id).await?;
         let prompt_id = source.prompt_id();

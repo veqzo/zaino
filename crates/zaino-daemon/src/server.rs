@@ -12,6 +12,7 @@ mod handlers;
 mod handshake;
 mod head_watcher;
 mod heartbeat;
+pub(crate) use heartbeat::Handle as TriggerHandle;
 mod orchestration;
 mod order;
 mod signals;
@@ -303,12 +304,18 @@ pub struct ServeHandle {
     /// Cancellation token that stops the server when cancelled.
     pub shutdown: CancellationToken,
     #[cfg(feature = "test-support")]
-    harnesses: Arc<HarnessRegistry>,
+    test: TestSupport,
     #[cfg(test)]
     agent_task: tokio::task::AbortHandle,
     #[cfg(test)]
     notifications: Notifier,
     task: tokio::task::JoinHandle<Result<(), ServerError>>,
+}
+
+#[cfg(feature = "test-support")]
+struct TestSupport {
+    harnesses: Arc<HarnessRegistry>,
+    usage: Arc<crate::usage::UsageManager>,
 }
 
 impl ServeHandle {
@@ -326,7 +333,7 @@ impl ServeHandle {
     /// Registers a test-only Harness adapter (such as `"fake"`) on the running server.
     #[cfg(feature = "test-support")]
     pub fn register_test_harness(&self, adapter: Arc<dyn crate::SessionHarnessAdapter>) {
-        self.harnesses.register(adapter);
+        self.test.harnesses.register(adapter);
     }
 
     /// Signals shutdown and waits for the server task to exit.

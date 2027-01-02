@@ -169,22 +169,16 @@ pub(crate) async fn dispatch_request(
         Method::LineupList => lineup::list(state, req.params).await,
         Method::LineupActivate => lineup::activate(state, req.params).await,
         Method::LineupUpdate => lineup::update(state, req.params).await,
-        Method::PrWatchCreate => {
+        method @ (Method::HeartbeatUpdate | Method::ScheduleUpdate | Method::PrWatchUpdate) => {
             state
                 .heartbeats
-                .watch(&state.sessions, req.params, client.name.clone())
+                .update(&state.sessions, method, req.params)
                 .await
         }
-        Method::HeartbeatCreate => {
+        method @ (Method::PrWatchCreate | Method::HeartbeatCreate | Method::ScheduleCreate) => {
             state
                 .heartbeats
-                .create(&state.sessions, req.params, client.name.clone())
-                .await
-        }
-        Method::ScheduleCreate => {
-            state
-                .heartbeats
-                .schedule(&state.sessions, req.params, client.name.clone())
+                .create_trigger(&state.sessions, method, req.params, client.name.clone())
                 .await
         }
         Method::ScheduleList
@@ -192,6 +186,9 @@ pub(crate) async fn dispatch_request(
         | Method::ScheduleResume
         | Method::ScheduleDelete
         | Method::ScheduleHistory
+        | Method::ScheduleRequestList
+        | Method::ScheduleRequestApprove
+        | Method::ScheduleRequestDeny
         | Method::PrWatchList
         | Method::HeartbeatList
         | Method::PrWatchPause

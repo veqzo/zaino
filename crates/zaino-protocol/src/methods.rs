@@ -1,9 +1,7 @@
 //! Phase 1 RPC method names, parameter schemas, result schemas, and live notifications.
 
-use crate::{ClientName, HarnessKind};
+use crate::{ClientName, HarnessKind, ProtocolVersion};
 use serde::{Deserialize, Serialize};
-
-use crate::ProtocolVersion;
 
 macro_rules! methods {
     ($($variant:ident => $name:ident,)+) => {
@@ -91,19 +89,21 @@ methods! {
     LineupList => METHOD_LINEUP_LIST,
     LineupActivate => METHOD_LINEUP_ACTIVATE,
     LineupUpdate => METHOD_LINEUP_UPDATE,
-ScheduleCreate => METHOD_SCHEDULE_CREATE,
+    ScheduleCreate => METHOD_SCHEDULE_CREATE, ScheduleUpdate => METHOD_SCHEDULE_UPDATE,
     ScheduleList => METHOD_SCHEDULE_LIST,
     SchedulePause => METHOD_SCHEDULE_PAUSE,
     ScheduleResume => METHOD_SCHEDULE_RESUME,
     ScheduleDelete => METHOD_SCHEDULE_DELETE,
-    ScheduleHistory => METHOD_SCHEDULE_HISTORY,
+    ScheduleHistory => METHOD_SCHEDULE_HISTORY, ScheduleRequestList => METHOD_SCHEDULE_REQUEST_LIST, ScheduleRequestApprove => METHOD_SCHEDULE_REQUEST_APPROVE, ScheduleRequestDeny => METHOD_SCHEDULE_REQUEST_DENY,
     PrWatchCreate => METHOD_PR_WATCH_CREATE,
+    PrWatchUpdate => METHOD_PR_WATCH_UPDATE,
     PrWatchList => METHOD_PR_WATCH_LIST,
     PrWatchPause => METHOD_PR_WATCH_PAUSE,
     PrWatchResume => METHOD_PR_WATCH_RESUME,
     PrWatchDelete => METHOD_PR_WATCH_DELETE,
     PrWatchHistory => METHOD_PR_WATCH_HISTORY,
-HeartbeatCreate => METHOD_HEARTBEAT_CREATE,
+    HeartbeatCreate => METHOD_HEARTBEAT_CREATE,
+    HeartbeatUpdate => METHOD_HEARTBEAT_UPDATE,
     HeartbeatList => METHOD_HEARTBEAT_LIST,
     HeartbeatPause => METHOD_HEARTBEAT_PAUSE,
     HeartbeatResume => METHOD_HEARTBEAT_RESUME,
@@ -1092,28 +1092,7 @@ pub struct ClientFocusParams {
 /// Live attention notice, separate from replayable history.
 pub const NOTIFY_SESSION_ATTENTION: &str = "session.attention";
 
-/// Session transition that needs user attention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttentionKind {
-    /// A permission decision is pending.
-    NeedsYou,
-    /// The turn finished.
-    Completed,
-    /// The Session failed.
-    Error,
-}
-
-/// Identity and cause of a live Session notice.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionAttention {
-    /// Session on the sending Daemon.
-    pub session_id: String,
-    /// Sequence of the associated state change.
-    pub seq: u64,
-    /// Reason to notify.
-    pub kind: AttentionKind,
-}
+pub use crate::attention::{AttentionKind, SessionAttention};
 
 /// Daemon-reported Session state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -12,14 +12,18 @@ test-support = []
 
 [dependencies]
 gethostname = "1.1"
+notify-rust = { version = "4.19", default-features = false }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 anyhow.workspace = true
 base64.workspace = true
+chrono = "0.4.45"
+chrono-tz = "=0.10.4"
 directories.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+iana-time-zone = "0.1.65"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 pulldown-cmark.workspace = true
 serde.workspace = true
@@ -43,6 +47,8 @@ gpui_platform = { workspace = true, features = ["font-kit"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Without these GPUI runs headless and opens no window. Tidy checks them.
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+# Async D-Bus notification click callbacks on Tokio without blocking threads.
+notify-rust = { version = "4.19", default-features = false, features = ["z-with-tokio"] }
 
 [target.'cfg(windows)'.dependencies]
 # Kill-on-close Job Object so an auto-started Daemon dies with a crashed Client.

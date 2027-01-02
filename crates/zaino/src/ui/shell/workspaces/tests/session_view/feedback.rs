@@ -38,12 +38,34 @@ async fn archived_session_ignores_late_attention(app: &mut TestAppContext) {
                 session_id: id.into(),
                 kind: zaino_protocol::AttentionKind::NeedsYou,
                 seq: 10,
+                schedule_request: None,
             },
         ));
     }
     f.advance(10);
     f.advance(500);
     assert_eq!(*messages.borrow(), ["Session needs you"]);
+}
+
+#[gpui::test]
+async fn a_schedule_request_attention_adds_no_second_notification(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    f.root_shell.update(&mut f.view, |shell, _| {
+        let captured = messages.clone();
+        shell.notices.sink = Box::new(move |message| captured.borrow_mut().push(message));
+    });
+    f.client.emit_notification(DaemonNotification::Attention(
+        zaino_protocol::SessionAttention {
+            session_id: "asking-session".into(),
+            kind: zaino_protocol::AttentionKind::NeedsYou,
+            seq: 10,
+            schedule_request: Some("10".into()),
+        },
+    ));
+    f.advance(10);
+    f.advance(500);
+    assert!(messages.borrow().is_empty());
 }
 
 #[gpui::test]
@@ -67,6 +89,7 @@ async fn attention_delivery(app: &mut TestAppContext) {
             session_id: id.to_owned(),
             kind,
             seq,
+            schedule_request: None,
         })
     };
     let current = notice(&f.session_id, NeedsYou, 1);
@@ -1060,6 +1083,7 @@ fn emit_attention(f: &Fixture, id: &str) {
             session_id: id.into(),
             kind: zaino_protocol::AttentionKind::NeedsYou,
             seq: 10,
+            schedule_request: None,
         },
     ));
 }

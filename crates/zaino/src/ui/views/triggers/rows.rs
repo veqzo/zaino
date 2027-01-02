@@ -1,27 +1,304 @@
-//! Row cards, delete confirmation, and history rendering for Triggers (`#519`).
+//! Compact trigger rows, inline delete confirmation, menu, and details (`DESIGN.md` §18.2–§18.4).
+
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, MouseButton,
+    ParentElement as _, ScrollAnchor, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div,
 };
-use zaino_protocol::{Heartbeat, HeartbeatRun, PrWatch, RunOutcome, Schedule};
+use zaino_protocol::{Heartbeat, PrWatch, Schedule};
 
 use crate::assets::FontFamilies;
-use crate::daemon_client::{TriggerAction, TriggerKind};
+use crate::daemon_client::TriggerKind;
 use crate::model::triggers::{
-    TriggerKey, TriggersViewModel, denial_reason_text, format_time_trigger, format_unix_seconds,
-    outcome_label,
+    TriggerDot, TriggerKey, TriggerSortBucket, TriggerStateView, TriggersViewModel,
+    format::usage_wait_harness_name, format_trigger_time, heartbeat_state, pr_watch_state,
+    pr_watch_time_text, schedule_state, trigger_time_tooltip,
 };
-use crate::theme::{colors, layout, tabular_figures, unit};
-use crate::ui::components::{Button, button, surface};
+use crate::theme::{colors, tabular_figures, unit};
+use crate::ui::sync_row::PulseRing;
 
-use super::{TriggersPage, error_line};
+use super::TriggersPage;
+use super::details::render_details;
+use super::motion;
+use super::row_menu::{render_inline_delete, render_row_menu};
 
-pub(super) fn render_section(kind: TriggerKind, rows: Vec<Div>, empty: &'static str) -> Div {
-    let mut section = div().flex().flex_col().gap(unit(8.0)).child(
+#[derive(Clone, Copy)]
+pub(super) struct RowAnim<'a> {
+    pub(super) now: Instant,
+    pub(super) animate: bool,
+    pub(super) details_progress: f32,
+    pub(super) closing: Option<&'a (TriggerKey, f32)>,
+}
+
+fn row_signature(item: &RowItem<'_>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    item.name.hash(&mut hasher);
+    item.subtitle.hash(&mut hasher);
+    item.time_text.hash(&mut hasher);
+    item.state.text.hash(&mut hasher);
+    item.state.secondary.hash(&mut hasher);
+    (item.state.dot as u8).hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(super) struct RowItem<'a> {
+    pub(super) key: TriggerKey,
+    pub(super) name: String,
+    pub(super) name_found: bool,
+    pub(super) subtitle: String,
+    pub(super) time_text: String,
+    pub(super) time_is_mono: bool,
+    pub(super) time_tooltip: String,
+    pub(super) state: TriggerStateView,
+    pub(super) prompt: Option<&'a str>,
+    pub(super) mode: Option<&'a str>,
+    pub(super) runs_summary: String,
+    pub(super) created_by: Option<&'a str>,
+    pub(super) paused: bool,
+    pub(super) session_id: Option<&'a str>,
+    pub(super) anchor: Option<ScrollAnchor>,
+}
+
+pub(super) fn collect_heartbeat_items<'a>(
+    model: &'a TriggersViewModel,
+    now_secs: i64,
+) -> Vec<RowItem<'a>> {
+    let mut items: Vec<RowItem<'a>> = model
+        .snapshot
+        .heartbeats
+        .iter()
+        .map(|item| heartbeat_row_item(item, model, now_secs))
+        .collect();
+    sort_items(&mut items, model);
+    items
+}
+
+pub(super) fn collect_schedule_items<'a>(
+    model: &'a TriggersViewModel,
+    now_secs: i64,
+) -> Vec<RowItem<'a>> {
+    let mut items: Vec<RowItem<'a>> = model
+        .snapshot
+        .schedules
+        .iter()
+        .map(|item| schedule_row_item(item, model, now_secs))
+        .collect();
+    sort_items(&mut items, model);
+    items
+}
+
+pub(super) fn collect_pr_watch_items<'a>(
+    model: &'a TriggersViewModel,
+    now_secs: i64,
+) -> Vec<RowItem<'a>> {
+    let mut items: Vec<RowItem<'a>> = model
+        .snapshot
+        .pr_watches
+        .iter()
+        .map(|item| pr_watch_row_item(item, model, now_secs))
+        .collect();
+    sort_items(&mut items, model);
+    items
+}
+
+fn sort_items(items: &mut [RowItem<'_>], model: &TriggersViewModel) {
+    items.sort_by(|a, b| {
+        a.state.bucket.cmp(&b.state.bucket).then_with(|| {
+            if a.state.bucket == TriggerSortBucket::Active {
+                let next_a = next_run_of(&a.key, model);
+                let next_b = next_run_of(&b.key, model);
+                next_a.unwrap_or(i64::MAX).cmp(&next_b.unwrap_or(i64::MAX))
+            } else {
+                a.key.id.cmp(&b.key.id)
+            }
+        })
+    });
+}
+
+fn next_run_of(key: &TriggerKey, model: &TriggersViewModel) -> Option<i64> {
+    match key.kind {
+        TriggerKind::Heartbeat => model
+            .snapshot
+            .heartbeats
+            .iter()
+            .find(|h| h.id == key.id)
+            .and_then(|h| h.next_run),
+        TriggerKind::Schedule => model
+            .snapshot
+            .schedules
+            .iter()
+            .find(|s| s.id == key.id)
+            .and_then(|s| s.next_run),
+        TriggerKind::PrWatch => model
+            .snapshot
+            .pr_watches
+            .iter()
+            .find(|w| w.id == key.id)
+            .and_then(|w| w.next_run),
+    }
+}
+
+fn heartbeat_row_item<'a>(
+    item: &'a Heartbeat,
+    model: &'a TriggersViewModel,
+    now_secs: i64,
+) -> RowItem<'a> {
+    let key = TriggerKey::new(TriggerKind::Heartbeat, &item.id);
+    let (name, name_found) = model.session_title(&item.config.session_id);
+    let first_line = item.config.prompt.lines().next().unwrap_or("").to_owned();
+    let harness_name = usage_wait_harness_name(item.usage_wait.as_ref());
+    let (time_text, time_is_mono) = format_trigger_time(
+        &item.config.trigger,
+        item.config.timezone.as_deref(),
+        &model.client_timezone,
+        harness_name.as_deref(),
+    );
+    let time_tooltip = trigger_time_tooltip(
+        &item.config.trigger,
+        item.config.timezone.as_deref(),
+        &model.client_timezone,
+    );
+    let state = heartbeat_state(
+        item,
+        model.latest_run(&key),
+        now_secs,
+        &model.client_timezone,
+    );
+    RowItem {
+        key,
+        name: name.to_owned(),
+        name_found,
+        subtitle: first_line,
+        time_text,
+        time_is_mono,
+        time_tooltip,
+        state,
+        prompt: Some(&item.config.prompt),
+        mode: item.config.mode.as_deref(),
+        runs_summary: format!("{} of {} runs", item.runs, item.config.max_runs),
+        created_by: item.created_by.as_deref(),
+        paused: item.pause_reason.is_some(),
+        session_id: Some(&item.config.session_id),
+        anchor: None,
+    }
+}
+
+fn schedule_row_item<'a>(
+    item: &'a Schedule,
+    model: &'a TriggersViewModel,
+    now_secs: i64,
+) -> RowItem<'a> {
+    let key = TriggerKey::new(TriggerKind::Schedule, &item.id);
+    let (ws_name, found) = model.workspace_name(&item.config.workspace_id);
+    let first_line = item.config.prompt.lines().next().unwrap_or("").to_owned();
+    let harness_name = usage_wait_harness_name(item.usage_wait.as_ref());
+    let (time_text, time_is_mono) = format_trigger_time(
+        &item.config.trigger,
+        item.config.timezone.as_deref(),
+        &model.client_timezone,
+        harness_name.as_deref(),
+    );
+    let time_tooltip = trigger_time_tooltip(
+        &item.config.trigger,
+        item.config.timezone.as_deref(),
+        &model.client_timezone,
+    );
+    let state = schedule_state(
+        item,
+        model.latest_run(&key),
+        now_secs,
+        &model.client_timezone,
+    );
+    let runs_summary = match item.config.max_runs {
+        Some(max) => format!("{} of {max} runs", item.runs),
+        None => format!("{} runs", item.runs),
+    };
+    RowItem {
+        key,
+        name: format!("{ws_name} · {}", item.config.role),
+        name_found: found,
+        subtitle: first_line,
+        time_text,
+        time_is_mono,
+        time_tooltip,
+        state,
+        prompt: Some(&item.config.prompt),
+        mode: item.config.mode.as_deref(),
+        runs_summary,
+        created_by: item.created_by.as_deref(),
+        paused: item.pause_reason.is_some(),
+        session_id: None,
+        anchor: None,
+    }
+}
+
+fn pr_watch_row_item<'a>(
+    item: &'a PrWatch,
+    model: &'a TriggersViewModel,
+    now_secs: i64,
+) -> RowItem<'a> {
+    let key = TriggerKey::new(TriggerKind::PrWatch, &item.id);
+    let name = match &item.title {
+        Some(title) if !title.trim().is_empty() => format!("#{} {title}", item.config.number),
+        _ => format!("{}#{}", item.config.repo, item.config.number),
+    };
+    let (sess_title, found) = model.session_title(&item.config.session_id);
+    let state = pr_watch_state(
+        item,
+        model.latest_run(&key),
+        now_secs,
+        &model.client_timezone,
+    );
+    RowItem {
+        key,
+        name,
+        name_found: found,
+        subtitle: sess_title.to_owned(),
+        time_text: pr_watch_time_text().to_owned(),
+        time_is_mono: false,
+        time_tooltip: format!("{}#{}", item.config.repo, item.config.number),
+        state,
+        prompt: None,
+        mode: item.config.mode.as_deref(),
+        runs_summary: format!("{} of {} runs", item.runs, item.config.max_runs),
+        created_by: item.created_by.as_deref(),
+        paused: item.pause_reason.is_some(),
+        session_id: Some(&item.config.session_id),
+        anchor: None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Row state, focus, and animation maps live on TriggersPage"
+)]
+pub(super) fn render_section(
+    kind: TriggerKind,
+    items: Vec<RowItem<'_>>,
+    model: &TriggersViewModel,
+    fonts: &FontFamilies,
+    connected: bool,
+    row_focus: &mut BTreeMap<TriggerKey, FocusHandle>,
+    pulses: &mut BTreeMap<TriggerKey, Entity<PulseRing>>,
+    row_fades: &mut BTreeMap<TriggerKey, (u64, Instant)>,
+    anim: RowAnim<'_>,
+    window: &mut Window,
+    cx: &mut Context<TriggersPage>,
+) -> Option<(Div, bool)> {
+    if items.is_empty() {
+        return None;
+    }
+    let count = items.len();
+    let mut needs_frame = false;
+    let mut section = div().flex().flex_col().gap(unit(4.0)).child(
         div()
             .pt(unit(6.0))
+            .pb(unit(2.0))
             .flex()
             .items_center()
             .gap(unit(8.0))
@@ -37,515 +314,350 @@ pub(super) fn render_section(kind: TriggerKind, rows: Vec<Div>, empty: &'static 
                     .text_size(unit(10.5))
                     .font_features(tabular_figures())
                     .text_color(colors::TEXT_MUTED.to_hsla())
-                    .child(rows.len().to_string()),
+                    .child(count.to_string()),
             ),
     );
-    if rows.is_empty() {
-        return section.child(
-            div()
-                .text_size(unit(12.0))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child(empty),
+    for item in items {
+        let (row, active) = render_row(
+            &item, model, fonts, connected, row_focus, pulses, row_fades, anim, window, cx,
         );
-    }
-    for row in rows {
+        needs_frame |= active;
         section = section.child(row);
     }
-    section
-}
-
-fn mode_label(mode: Option<&str>) -> String {
-    mode.map_or_else(|| "Default mode".into(), |id| format!("Mode {id}"))
-}
-
-pub(super) fn render_heartbeat_row(
-    item: &Heartbeat,
-    model: &TriggersViewModel,
-    fonts: &FontFamilies,
-    window: &mut Window,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    render_trigger_card(
-        TriggerKind::Heartbeat,
-        &item.id,
-        &format!(
-            "Session {} · {}",
-            item.config.session_id,
-            mode_label(item.config.mode.as_deref())
-        ),
-        &format!(
-            "{} · {}",
-            format_time_trigger(&item.config.trigger),
-            item.config.prompt
-        ),
-        item.next_run,
-        item.pause_reason.as_deref(),
-        item.created_by.as_deref(),
-        &format!("{}/{} runs", item.runs, item.config.max_runs),
-        model,
-        fonts,
-        window,
-        cx,
-    )
-}
-
-pub(super) fn render_schedule_row(
-    item: &Schedule,
-    model: &TriggersViewModel,
-    fonts: &FontFamilies,
-    window: &mut Window,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    let archive = if item.config.auto_archive {
-        "auto-archive"
-    } else {
-        "keep worktree"
-    };
-    render_trigger_card(
-        TriggerKind::Schedule,
-        &item.id,
-        &format!(
-            "{} · {} · {}",
-            item.config.workspace_id,
-            item.config.role,
-            mode_label(item.config.mode.as_deref())
-        ),
-        &format!(
-            "{} · {archive} · {}",
-            format_time_trigger(&item.config.trigger),
-            item.config.prompt
-        ),
-        item.next_run,
-        item.pause_reason.as_deref(),
-        item.created_by.as_deref(),
-        &format!("{} runs", item.runs),
-        model,
-        fonts,
-        window,
-        cx,
-    )
-}
-
-pub(super) fn render_pr_watch_row(
-    item: &PrWatch,
-    model: &TriggersViewModel,
-    fonts: &FontFamilies,
-    window: &mut Window,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    render_trigger_card(
-        TriggerKind::PrWatch,
-        &item.id,
-        &format!("{}#{}", item.config.repo, item.config.number),
-        &format!(
-            "Session {} · {}",
-            item.config.session_id,
-            mode_label(item.config.mode.as_deref())
-        ),
-        item.next_run,
-        item.pause_reason.as_deref(),
-        item.created_by.as_deref(),
-        &format!("{}/{} wakes", item.runs, item.config.max_runs),
-        model,
-        fonts,
-        window,
-        cx,
-    )
+    Some((section, needs_frame))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Shared row renderer for all three trigger DTOs"
+    reason = "Row state, focus, and animation maps live on TriggersPage"
 )]
-fn render_trigger_card(
-    kind: TriggerKind,
-    id: &str,
-    title: &str,
-    subtitle: &str,
-    next_run: Option<i64>,
-    pause_reason: Option<&str>,
-    created_by: Option<&str>,
-    runs_label: &str,
+fn render_row(
+    item: &RowItem<'_>,
     model: &TriggersViewModel,
     fonts: &FontFamilies,
+    connected: bool,
+    row_focus: &mut BTreeMap<TriggerKey, FocusHandle>,
+    pulses: &mut BTreeMap<TriggerKey, Entity<PulseRing>>,
+    row_fades: &mut BTreeMap<TriggerKey, (u64, Instant)>,
+    anim: RowAnim<'_>,
     window: &mut Window,
     cx: &mut Context<TriggersPage>,
-) -> Div {
-    let key = TriggerKey::new(kind, id);
-    let busy = model.busy.as_ref() == Some(&key);
-    let expanded = model.expanded.as_ref() == Some(&key);
+) -> (Div, bool) {
+    let key = item.key.clone();
     let confirming = model
         .confirm_delete
         .as_ref()
-        .is_some_and(|pending| pending.kind == kind && pending.id == id);
-    let paused = pause_reason.is_some();
-    let latest_refusal = model.latest_refusal(&key);
-    let (state_label, state_color) = if paused {
-        ("Paused", colors::WARNING)
-    } else if latest_refusal.is_some() {
-        ("Refused", colors::DANGER)
-    } else {
-        ("Active", colors::SUCCESS)
-    };
-    let next_label = next_run.map_or_else(|| "—".to_owned(), format_unix_seconds);
-    let mut card = surface()
-        .debug_selector({
-            let selector = format!("trigger-card-{id}");
-            move || selector.clone()
-        })
-        .px(unit(16.0))
-        .py(unit(14.0))
-        .rounded(unit(layout::CARD_RADIUS))
-        .flex()
-        .flex_col()
-        .gap(unit(8.0))
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap(unit(12.0))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(unit(3.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(unit(8.0))
-                                .child(
-                                    div()
-                                        .w(unit(6.0))
-                                        .h(unit(6.0))
-                                        .rounded_full()
-                                        .bg(state_color.to_hsla()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(unit(13.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(colors::TEXT.to_hsla())
-                                        .child(title.to_owned()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(unit(11.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(state_color.to_hsla())
-                                        .child(state_label),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(unit(12.0))
-                                .text_color(colors::TEXT_3.to_hsla())
-                                .child(subtitle.to_owned()),
-                        ),
-                )
-                .child(render_card_actions(
-                    kind, id, title, paused, model, window, cx,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(unit(14.0))
-                .text_size(unit(11.5))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child(format!("Next run: {next_label}"))
-                .child(
-                    div()
-                        .font_family(fonts.mono.clone())
-                        .font_features(tabular_figures())
-                        .child(runs_label.to_owned()),
-                )
-                .when_some(created_by, |el, creator| {
-                    el.child(format!("Created by: {creator}"))
-                })
-                .when_some(pause_reason, |el, reason| {
-                    el.child(
-                        div()
-                            .text_color(colors::WARNING.to_hsla())
-                            .child(format!("Paused: {reason}")),
-                    )
-                })
-                .when_some(latest_refusal, |el, reason| {
-                    el.child(
-                        div()
-                            .text_color(colors::DANGER.to_hsla())
-                            .child(format!("Last refusal: {}", denial_reason_text(reason))),
-                    )
-                }),
-        );
+        .is_some_and(|pending| pending.kind == key.kind && pending.id == key.id);
     if confirming {
-        card = card.child(render_delete_confirm(kind, id, title, busy, window, cx));
+        let busy = model.busy.as_ref() == Some(&key);
+        let running = item.state.dot == TriggerDot::SuccessPulse;
+        return (render_inline_delete(&key, running, busy, window, cx), false);
+    }
+
+    let sig = row_signature(item);
+    let fade_start = match row_fades.get(&key) {
+        Some((prev_sig, started)) if *prev_sig == sig => *started,
+        _ => {
+            row_fades.insert(key.clone(), (sig, anim.now));
+            anim.now
+        }
+    };
+    let (fade_progress, fade_active) = motion::eased_progress(
+        Some(fade_start),
+        anim.now,
+        motion::ROW_FADE_DURATION,
+        anim.animate,
+    );
+    let row_opacity = fade_progress * if connected { 1.0 } else { 0.5 };
+
+    let expanded = model.expanded.as_ref() == Some(&key);
+    let menu_open = model.row_menu.as_ref() == Some(&key);
+    let row_err = model
+        .row_error
+        .as_ref()
+        .filter(|(k, _)| k == &key)
+        .map(|(_, msg)| msg.clone());
+
+    let focus_handle = row_focus
+        .entry(key.clone())
+        .or_insert_with(|| cx.focus_handle().tab_stop(true))
+        .clone();
+    let row_focused = focus_handle.is_focused(window);
+    let group_name = SharedString::from(format!("trigger-row-group-{:?}-{}", key.kind, key.id));
+
+    let toggle_key = key.clone();
+    let menu_key = key.clone();
+    let key_menu_key = key.clone();
+    let right_click_key = key.clone();
+    let selector_id = key.id.clone();
+
+    let dot = render_dot(&key, item.state.dot, pulses, cx);
+    let state_color = match item.state.dot {
+        TriggerDot::Danger => colors::DANGER,
+        TriggerDot::Warning => colors::WARNING,
+        TriggerDot::Success | TriggerDot::SuccessPulse => colors::TEXT_2,
+        TriggerDot::Muted | TriggerDot::None => colors::TEXT_MUTED,
+    };
+    let time_el = render_row_time(&key, item, fonts);
+
+    let mut row = div()
+        .id(SharedString::from(format!(
+            "trigger-row-{:?}-{}",
+            key.kind, key.id
+        )))
+        .group(group_name.clone())
+        .track_focus(&focus_handle)
+        .debug_selector(move || format!("trigger-card-{selector_id}"))
+        .anchor_scroll(item.anchor.clone())
+        .relative()
+        .h(unit(44.0))
+        .px(unit(10.0))
+        .rounded(unit(9.0))
+        .opacity(row_opacity)
+        .when(menu_open, |el| el.bg(colors::BG_HOVER.to_hsla()))
+        .when(connected, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_history(toggle_key.kind, toggle_key.id.clone(), cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_row_menu(right_click_key.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                    handle_row_key(this, event, &key_menu_key, menu_open, cx);
+                }))
+        })
+        .flex()
+        .items_center()
+        .gap(unit(10.0))
+        .child(dot)
+        .child(render_row_labels(item, model.daemon_tag.as_ref()))
+        .child(time_el)
+        .child(render_row_state(item, state_color));
+
+    if connected {
+        row = row.child(render_row_menu_button(
+            &key,
+            menu_key,
+            group_name,
+            menu_open || row_focused,
+            cx,
+        ));
+    }
+
+    let mut wrapper = div().relative().flex().flex_col().child(row);
+    if menu_open {
+        wrapper = wrapper.child(render_row_menu(item, cx));
+    }
+    if let Some(err) = row_err {
+        wrapper = wrapper.child(
+            div()
+                .pl(unit(26.0))
+                .pt(unit(2.0))
+                .child(super::error_line(err)),
+        );
     }
     if expanded {
-        card = card.child(render_history_box(&key, model, fonts));
+        wrapper = wrapper.child(render_details(
+            item,
+            model,
+            fonts,
+            anim.details_progress,
+            window,
+            cx,
+        ));
+    } else if let Some((closing_key, progress)) = anim.closing
+        && closing_key == &key
+    {
+        wrapper = wrapper.child(render_details(item, model, fonts, *progress, window, cx));
     }
-    card
+    (wrapper, fade_active)
 }
 
-fn render_card_actions(
-    kind: TriggerKind,
-    id: &str,
-    title: &str,
-    paused: bool,
-    model: &TriggersViewModel,
-    window: &mut Window,
+fn handle_row_key(
+    page: &mut TriggersPage,
+    event: &gpui::KeyDownEvent,
+    key: &TriggerKey,
+    menu_open: bool,
     cx: &mut Context<TriggersPage>,
-) -> Div {
-    let key = TriggerKey::new(kind, id);
-    let busy = model.busy.as_ref() == Some(&key);
-    let expanded = model.expanded.as_ref() == Some(&key);
-    let confirming = model
-        .confirm_delete
-        .as_ref()
-        .is_some_and(|pending| pending.kind == kind && pending.id == id);
-    let toggle_action = if paused {
-        TriggerAction::Resume
-    } else {
-        TriggerAction::Pause
-    };
-    let toggle_id = id.to_owned();
-    let history_id = id.to_owned();
-    let delete_id = id.to_owned();
-    let delete_label = title.to_owned();
-    div()
+) {
+    let m = event.keystroke.modifiers;
+    let shift_f10 = event.keystroke.key == "f10" && m.shift && !m.control && !m.platform && !m.alt;
+    let menu_key_pressed =
+        event.keystroke.key == "menu" && !m.shift && !m.control && !m.platform && !m.alt;
+    if shift_f10 || menu_key_pressed {
+        page.open_row_menu(key.clone(), cx);
+        cx.stop_propagation();
+    } else if event.keystroke.key == "escape" && menu_open {
+        page.close_row_menu(cx);
+        cx.stop_propagation();
+    }
+}
+
+fn render_row_time(
+    key: &TriggerKey,
+    item: &RowItem<'_>,
+    fonts: &FontFamilies,
+) -> gpui::Stateful<Div> {
+    let time_selector = format!("trigger-time-{}", key.id);
+    let mut time_el = div()
+        .id(SharedString::from(format!(
+            "trigger-time-{:?}-{}",
+            key.kind, key.id
+        )))
+        .debug_selector(move || time_selector)
         .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(unit(6.0))
-        .child(
-            button(
-                SharedString::from(format!("trigger-history-{kind:?}-{id}")),
-                Button::Bordered,
-                true,
-                window,
-                cx,
-            )
-            .debug_selector({
-                let selector = format!("trigger-history-{id}");
-                move || selector.clone()
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_history(kind, history_id.clone(), cx);
-            }))
-            .child(if expanded { "Hide history" } else { "History" }),
-        )
-        .child(
-            button(
-                SharedString::from(format!("trigger-toggle-{kind:?}-{id}")),
-                Button::Bordered,
-                !busy,
-                window,
-                cx,
-            )
-            .debug_selector({
-                let selector = format!("trigger-toggle-{id}");
-                move || selector.clone()
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.run_action(kind, toggle_id.clone(), toggle_action, cx);
-            }))
-            .child(if paused { "Resume" } else { "Pause" }),
-        )
-        .child(
-            button(
-                SharedString::from(format!("trigger-delete-{kind:?}-{id}")),
-                Button::Bordered,
-                !busy && !confirming,
-                window,
-                cx,
-            )
-            .debug_selector({
-                let selector = format!("trigger-delete-{id}");
-                move || selector.clone()
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.request_delete(kind, delete_id.clone(), delete_label.clone(), cx);
-            }))
-            .child("Delete"),
-        )
+        .text_size(unit(if item.time_is_mono { 11.0 } else { 12.0 }))
+        .text_color(colors::TEXT_2.to_hsla())
+        .child(item.time_text.clone());
+    if item.time_is_mono {
+        time_el = time_el.font_family(fonts.mono.clone());
+    }
+    time_el.tooltip(crate::ui::sync_row::sync_tooltip(SharedString::from(
+        item.time_tooltip.clone(),
+    )))
 }
 
-fn render_delete_confirm(
-    kind: TriggerKind,
-    id: &str,
-    title: &str,
-    busy: bool,
-    window: &mut Window,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    let confirm_id = id.to_owned();
+fn render_row_labels(item: &RowItem<'_>, daemon_tag: Option<&String>) -> Div {
+    let name_color = if item.name_found {
+        colors::TEXT
+    } else {
+        colors::TEXT_MUTED
+    };
     div()
-        .debug_selector({
-            let selector = format!("trigger-delete-confirm-{id}");
-            move || selector.clone()
-        })
-        .p(unit(12.0))
-        .rounded(unit(10.0))
-        .bg(colors::DANGER_BG.to_hsla())
-        .border_1()
-        .border_color(colors::DANGER_BORDER.to_hsla())
+        .flex_1()
+        .min_w_0()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap(unit(12.0))
-        .child(
-            div()
-                .text_size(unit(12.0))
-                .text_color(colors::TEXT.to_hsla())
-                .child(format!(
-                    "Delete {} \"{title}\"? This cannot be undone.",
-                    kind.label()
-                )),
-        )
+        .flex_col()
+        .justify_center()
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(unit(6.0))
+                .min_w_0()
                 .child(
-                    button(
-                        SharedString::from(format!("trigger-cancel-delete-{kind:?}-{id}")),
-                        Button::Bordered,
-                        true,
-                        window,
-                        cx,
-                    )
-                    .debug_selector({
-                        let selector = format!("trigger-cancel-delete-{id}");
-                        move || selector.clone()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_delete(cx)))
-                    .child("Cancel"),
+                    div()
+                        .text_size(unit(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(name_color.to_hsla())
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(item.name.clone()),
                 )
-                .child(
-                    button(
-                        SharedString::from(format!("trigger-confirm-delete-{kind:?}-{id}")),
-                        Button::Primary,
-                        !busy,
-                        window,
-                        cx,
+                .when_some(daemon_tag, |el, tag| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(unit(5.0))
+                            .rounded(unit(5.0))
+                            .bg(colors::BG_HOVER.to_hsla())
+                            .text_size(unit(10.0))
+                            .text_color(colors::TEXT_MUTED.to_hsla())
+                            .child(tag.clone()),
                     )
-                    .debug_selector({
-                        let selector = format!("trigger-confirm-delete-{id}");
-                        move || selector.clone()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.run_action(kind, confirm_id.clone(), TriggerAction::Delete, cx);
-                    }))
-                    .child("Confirm delete"),
-                ),
+                }),
         )
-}
-
-fn render_history_box(key: &TriggerKey, model: &TriggersViewModel, fonts: &FontFamilies) -> Div {
-    let mut box_el = div()
-        .debug_selector({
-            let selector = format!("trigger-history-box-{}", key.id);
-            move || selector.clone()
-        })
-        .p(unit(10.0))
-        .rounded(unit(10.0))
-        .bg(colors::BG_WINDOW.to_hsla())
-        .border_1()
-        .border_color(colors::BORDER_CARD.to_hsla())
-        .flex()
-        .flex_col()
-        .gap(unit(6.0));
-    if model.history_loading.as_ref() == Some(key) {
-        return box_el.child(
-            div()
-                .text_size(unit(12.0))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child("Loading history…"),
-        );
-    }
-    if let Some((err_key, message)) = &model.history_error
-        && err_key == key
-    {
-        return box_el.child(error_line(format!("Could not load history: {message}")));
-    }
-    let Some(runs) = model.histories.get(key).filter(|r| !r.is_empty()) else {
-        return box_el.child(
-            div()
-                .text_size(unit(12.0))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child("No runs recorded yet."),
-        );
-    };
-    for run in runs.iter().rev() {
-        box_el = box_el.child(render_history_entry(run, fonts));
-    }
-    box_el
-}
-
-fn render_history_entry(run: &HeartbeatRun, fonts: &FontFamilies) -> Div {
-    let outcome_color = match run.outcome {
-        RunOutcome::Submitted => colors::SUCCESS,
-        RunOutcome::Refused | RunOutcome::Failed | RunOutcome::Missing => colors::DANGER,
-        RunOutcome::SkippedBusy | RunOutcome::Pending | RunOutcome::Archived => colors::TEXT_MUTED,
-    };
-    let mut row = div().flex().flex_col().gap(unit(2.0)).child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(unit(10.0))
-            .text_size(unit(11.5))
-            .child(
+        .when(!item.subtitle.is_empty(), |el| {
+            el.child(
                 div()
-                    .font_family(fonts.mono.clone())
-                    .font_features(tabular_figures())
-                    .text_color(colors::TEXT_2.to_hsla())
-                    .child(format_unix_seconds(run.scheduled_at)),
+                    .text_size(unit(11.5))
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(item.subtitle.clone()),
             )
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(outcome_color.to_hsla())
-                    .child(outcome_label(run.outcome)),
-            ),
-    );
-    if let Some(reason) = run.reason {
-        row = row.child(
-            div()
-                .text_size(unit(11.5))
-                .text_color(colors::DANGER.to_hsla())
-                .child(denial_reason_text(reason)),
-        );
-    }
-    if let Some(reason) = &run.cancelled_reason {
-        row = row.child(
-            div()
-                .text_size(unit(11.5))
-                .text_color(colors::WARNING.to_hsla())
-                .child(format!("Cancelled: {reason}")),
-        );
-    }
-    if let Some(schedule) = &run.schedule {
-        row = row.child(
-            div()
-                .text_size(unit(11.0))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child(format!(
-                    "Workspace {} · {}",
-                    schedule.workspace_id, schedule.archive
-                )),
-        );
-    }
-    row
+        })
 }
-#[cfg(test)]
-#[test]
-fn row_distinguishes_explicit_mode_from_default() {
-    assert_eq!(mode_label(Some("plan")), "Mode plan");
-    assert_eq!(mode_label(None), "Default mode");
+
+fn render_row_state(item: &RowItem<'_>, state_color: crate::theme::ColorToken) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(unit(6.0))
+        .text_size(unit(12.0))
+        .font_features(tabular_figures())
+        .text_color(state_color.to_hsla())
+        .child(item.state.text.clone())
+        .when_some(item.state.secondary.as_ref(), |el, sec| {
+            el.child(
+                div()
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .child(sec.clone()),
+            )
+        })
+}
+
+fn render_row_menu_button(
+    key: &TriggerKey,
+    menu_key: TriggerKey,
+    group_name: SharedString,
+    visible: bool,
+    cx: &mut Context<TriggersPage>,
+) -> gpui::Stateful<Div> {
+    let menu_sel = key.id.clone();
+    div()
+        .id(SharedString::from(format!(
+            "trigger-menu-btn-{:?}-{}",
+            key.kind, key.id
+        )))
+        .debug_selector(move || format!("trigger-menu-{menu_sel}"))
+        .w(unit(28.0))
+        .h(unit(28.0))
+        .rounded(unit(7.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(unit(14.0))
+        .text_color(colors::TEXT_3.to_hsla())
+        .opacity(if visible { 1.0 } else { 0.0 })
+        .group_hover(group_name, |s| s.opacity(1.0))
+        .hover(|s| {
+            s.bg(colors::BG_SELECTED.to_hsla())
+                .text_color(colors::TEXT.to_hsla())
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_row_menu(menu_key.clone(), cx);
+            cx.stop_propagation();
+        }))
+        .child("⋯")
+}
+
+fn render_dot(
+    key: &TriggerKey,
+    dot: TriggerDot,
+    pulses: &mut BTreeMap<TriggerKey, Entity<PulseRing>>,
+    cx: &mut Context<TriggersPage>,
+) -> Div {
+    if dot == TriggerDot::SuccessPulse {
+        let debug_id = format!("trigger-pulse-{}", key.id);
+        let entity = pulses
+            .entry(key.clone())
+            .or_insert_with(|| cx.new(|_| PulseRing::new(debug_id, colors::SUCCESS)))
+            .clone();
+        entity.update(cx, |ring, cx| ring.configure(true, colors::SUCCESS, cx));
+        return div().flex_shrink_0().child(entity);
+    }
+    if let Some(entity) = pulses.get(key) {
+        entity.update(cx, |ring, cx| ring.configure(false, colors::SUCCESS, cx));
+    }
+    let color = match dot {
+        TriggerDot::None => colors::TRANSPARENT,
+        TriggerDot::Muted => colors::IDLE,
+        TriggerDot::Success | TriggerDot::SuccessPulse => colors::SUCCESS,
+        TriggerDot::Warning => colors::WARNING,
+        TriggerDot::Danger => colors::DANGER,
+    };
+    div()
+        .flex_shrink_0()
+        .w(unit(6.0))
+        .h(unit(6.0))
+        .rounded_full()
+        .bg(color.to_hsla())
 }

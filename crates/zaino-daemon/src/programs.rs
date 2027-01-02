@@ -69,6 +69,7 @@ pub(crate) struct ProgramTable {
     rtk: ProgramSpec,
     rtk_installer: ProgramSpec,
     session: BTreeMap<String, ProgramSpec>,
+    pub(crate) triggers: TriggerLimits,
     usage: BTreeMap<String, UsagePollSettings>,
 }
 
@@ -93,6 +94,7 @@ impl Default for ProgramTable {
                 ProgramSpec::new("brew", ["install", "rtk-ai/tap/rtk"])
             },
             session: BTreeMap::new(),
+            triggers: TriggerLimits::default(),
             usage: BTreeMap::new(),
         }
     }
@@ -147,6 +149,7 @@ impl ProgramTable {
         };
         let settings: ProgramSettingsFile = toml::from_str(&raw)?;
         let mut table = Self {
+            triggers: settings.triggers,
             usage: settings.usage,
             ..Self::default()
         };
@@ -231,6 +234,8 @@ pub(crate) enum ProgramFileError {
 #[derive(Debug, Deserialize)]
 struct ProgramSettingsFile {
     #[serde(default)]
+    triggers: TriggerLimits,
+    #[serde(default)]
     programs: BTreeMap<String, ProgramSettingsEntry>,
     #[serde(default)]
     usage: BTreeMap<String, UsagePollSettings>,
@@ -241,6 +246,24 @@ struct ProgramSettingsFile {
 pub(crate) struct UsagePollSettings {
     pub(crate) base_url: Option<String>,
     pub(crate) poll_interval_seconds: Option<std::num::NonZeroU64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TriggerLimits {
+    max_active_schedules: Option<std::num::NonZeroUsize>,
+    max_self_heartbeat_runs: Option<std::num::NonZeroU32>,
+}
+
+impl TriggerLimits {
+    pub(crate) fn schedules(self) -> usize {
+        self.max_active_schedules
+            .map_or(10, std::num::NonZeroUsize::get)
+    }
+    pub(crate) fn self_runs(self) -> u32 {
+        self.max_self_heartbeat_runs
+            .map_or(1000, std::num::NonZeroU32::get)
+    }
 }
 
 #[derive(Debug, Deserialize)]

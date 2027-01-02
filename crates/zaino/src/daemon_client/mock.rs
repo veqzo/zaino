@@ -182,11 +182,13 @@ struct MockTriggers {
     next_id: u64,
     heartbeats: Vec<zaino_protocol::Heartbeat>,
     schedules: Vec<zaino_protocol::Schedule>,
+    schedule_requests: Vec<zaino_protocol::ScheduleRequest>,
     pr_watches: Vec<zaino_protocol::PrWatch>,
     histories: HashMap<(super::TriggerKind, String), Vec<zaino_protocol::HeartbeatRun>>,
     history_gate: Option<Arc<tokio::sync::Notify>>,
     create_error: Option<String>,
     list_error: Option<String>,
+    request_error: Option<String>,
 }
 
 impl MockTriggers {
@@ -221,6 +223,20 @@ impl MockDaemonClient {
     pub fn set_schedules(&self, items: Vec<zaino_protocol::Schedule>) {
         if let Ok(mut guard) = self.triggers.lock() {
             guard.schedules = items;
+        }
+    }
+
+    /// Replaces the pending Schedule requests returned by `schedule.request.list`.
+    pub fn set_schedule_requests(&self, items: Vec<zaino_protocol::ScheduleRequest>) {
+        if let Ok(mut guard) = self.triggers.lock() {
+            guard.schedule_requests = items;
+        }
+    }
+
+    /// Makes subsequent Schedule request approve/deny RPCs fail with the given message.
+    pub fn set_schedule_request_error(&self, error: Option<String>) {
+        if let Ok(mut guard) = self.triggers.lock() {
+            guard.request_error = error;
         }
     }
 
@@ -703,6 +719,12 @@ impl MockDaemonClient {
     /// Returns how many times `daemon.shutdown` was called.
     pub fn shutdown_count(&self) -> usize {
         self.shutdown_calls.load(Ordering::SeqCst)
+    }
+
+    /// Replaces the mock Session list returned by `session.list`.
+    #[cfg(test)]
+    pub fn set_sessions(&self, sessions: Vec<SessionDto>) {
+        *self.sessions.lock().expect("mock lock") = sessions;
     }
 
     /// Makes the next and later `session.create` calls fail with `message`.
@@ -1748,10 +1770,47 @@ impl DaemonClient for MockDaemonClient {
                 next_run: Some(1_800_000_000),
                 runs: 0,
                 pause_reason: None,
+                usage_wait: None,
                 created_by: None,
+                title: None,
+                pr_state: None,
+                last_error: None,
+                last_run: None,
             };
             guard.heartbeats.push(item.clone());
             Ok(item)
+        })
+    }
+
+    fn heartbeat_update(
+        &self,
+        params: zaino_protocol::TriggerUpdate<zaino_protocol::HeartbeatCreate>,
+    ) -> ClientFuture<'_, zaino_protocol::Heartbeat> {
+        Box::pin(async move {
+            let mut guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.create_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            let item = guard
+                .heartbeats
+                .iter_mut()
+                .find(|entry| entry.id == params.id)
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("Heartbeat {} not found", params.id),
+                    data: None,
+                })?;
+            item.config = params.config;
+            Ok(item.clone())
         })
     }
 
@@ -1798,10 +1857,139 @@ impl DaemonClient for MockDaemonClient {
                 next_run: Some(1_800_000_000),
                 runs: 0,
                 pause_reason: None,
+                usage_wait: None,
                 created_by: None,
+                title: None,
+                pr_state: None,
+                last_error: None,
+                last_run: None,
             };
             guard.schedules.push(item.clone());
             Ok(item)
+        })
+    }
+
+    fn schedule_update(
+        &self,
+        params: zaino_protocol::TriggerUpdate<zaino_protocol::ScheduleCreate>,
+    ) -> ClientFuture<'_, zaino_protocol::Schedule> {
+        Box::pin(async move {
+            let mut guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.create_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            let item = guard
+                .schedules
+                .iter_mut()
+                .find(|entry| entry.id == params.id)
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("Schedule {} not found", params.id),
+                    data: None,
+                })?;
+            item.config = params.config;
+            Ok(item.clone())
+        })
+    }
+
+    fn schedule_request_list(&self) -> ClientFuture<'_, Vec<zaino_protocol::ScheduleRequest>> {
+        Box::pin(async move {
+            let guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.list_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            Ok(guard.schedule_requests.clone())
+        })
+    }
+
+    fn schedule_request_approve(
+        &self,
+        params: zaino_protocol::ScheduleRequestApprove,
+    ) -> ClientFuture<'_, zaino_protocol::Schedule> {
+        Box::pin(async move {
+            let mut guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.request_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            let idx = guard
+                .schedule_requests
+                .iter()
+                .position(|req| req.id == params.id)
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: "Schedule request not found".to_owned(),
+                    data: None,
+                })?;
+            if guard.schedule_requests[idx].content_hash != params.content_hash {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: "Schedule request content changed".to_owned(),
+                    data: None,
+                });
+            }
+            let req = guard.schedule_requests.remove(idx);
+            let item = zaino_protocol::Schedule {
+                id: guard.alloc_id(),
+                config: req.config,
+                next_run: Some(1_800_000_000),
+                runs: 0,
+                pause_reason: None,
+                usage_wait: None,
+                created_by: Some(req.requested_by),
+                title: None,
+                pr_state: None,
+                last_error: None,
+                last_run: None,
+            };
+            guard.schedules.push(item.clone());
+            Ok(item)
+        })
+    }
+
+    fn schedule_request_deny(&self, id: String) -> ClientFuture<'_, ()> {
+        Box::pin(async move {
+            let mut guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.request_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            guard.schedule_requests.retain(|req| req.id != id);
+            Ok(())
         })
     }
 
@@ -1848,10 +2036,47 @@ impl DaemonClient for MockDaemonClient {
                 next_run: Some(1_800_000_000),
                 runs: 0,
                 pause_reason: None,
+                usage_wait: None,
                 created_by: None,
+                title: None,
+                pr_state: None,
+                last_error: None,
+                last_run: None,
             };
             guard.pr_watches.push(item.clone());
             Ok(item)
+        })
+    }
+
+    fn pr_watch_update(
+        &self,
+        params: zaino_protocol::TriggerUpdate<zaino_protocol::PrWatchCreate>,
+    ) -> ClientFuture<'_, zaino_protocol::PrWatch> {
+        Box::pin(async move {
+            let mut guard = self
+                .triggers
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(message) = &guard.create_error {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                });
+            }
+            let item = guard
+                .pr_watches
+                .iter_mut()
+                .find(|entry| entry.id == params.id)
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("PR Watch {} not found", params.id),
+                    data: None,
+                })?;
+            item.config = params.config;
+            Ok(item.clone())
         })
     }
 

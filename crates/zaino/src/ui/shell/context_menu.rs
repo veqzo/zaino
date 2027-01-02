@@ -29,7 +29,10 @@ fn menu_height(actions: usize, dividers: usize) -> f32 {
 }
 
 fn is_divider(action: ContextAction) -> bool {
-    matches!(action, ContextAction::CopyBranch | ContextAction::Bind)
+    matches!(
+        action,
+        ContextAction::CopyBranch | ContextAction::Bind | ContextAction::WakeLater
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +45,8 @@ enum ContextAction {
     Unpin,
     Refresh,
     Archive,
+    WakeLater,
+    WatchPr,
 }
 
 impl ContextAction {
@@ -51,6 +56,8 @@ impl ContextAction {
         Self::CopyBranch,
         Self::Archive,
     ];
+
+    const TRIGGER_ACTIONS: [Self; 2] = [Self::WakeLater, Self::WatchPr];
 
     fn label(self) -> &'static str {
         match self {
@@ -62,6 +69,8 @@ impl ContextAction {
             Self::Unpin => "Remove pin",
             Self::Refresh => "Refresh Ticket",
             Self::Archive => "Archive session",
+            Self::WakeLater => "Wake later…",
+            Self::WatchPr => "Watch pull request…",
         }
     }
 
@@ -78,7 +87,9 @@ impl ContextAction {
             | Self::Bind
             | Self::NoTicket
             | Self::Unpin
-            | Self::Refresh => None,
+            | Self::Refresh
+            | Self::WakeLater
+            | Self::WatchPr => None,
         }
     }
 
@@ -92,6 +103,8 @@ impl ContextAction {
             Self::Unpin => "context-menu-unpin",
             Self::Refresh => "context-menu-refresh",
             Self::Archive => "context-menu-archive",
+            Self::WakeLater => "context-menu-wake-later",
+            Self::WatchPr => "context-menu-watch-pr",
         }
     }
 }
@@ -149,7 +162,15 @@ impl ContextMenuView {
     /// Removes the Ticket actions when GitHub Tickets are turned off.
     pub(super) fn hide_ticket_actions(&mut self, cx: &mut Context<Self>) {
         if let Some(menu) = self.open.as_mut() {
-            menu.actions.truncate(ContextAction::ALL.len());
+            menu.actions.retain(|action| {
+                !matches!(
+                    action,
+                    ContextAction::Bind
+                        | ContextAction::NoTicket
+                        | ContextAction::Unpin
+                        | ContextAction::Refresh
+                )
+            });
             menu.selection.resolve(&menu.actions, |action| action);
             cx.notify();
         }
@@ -227,6 +248,7 @@ impl ZainoShell {
                 actions.push(ContextAction::Refresh);
             }
         }
+        actions.extend(ContextAction::TRIGGER_ACTIONS);
         let menu = OpenMenu {
             actions,
             session_id: session_id.to_owned(),
@@ -305,6 +327,22 @@ impl ZainoShell {
             ContextAction::Refresh => self.refresh_ticket(session_id, cx),
             ContextAction::Archive => {
                 self.request_archive_session(session_id, cx);
+            }
+            ContextAction::WakeLater => {
+                self.open_trigger_dialog_for_session(
+                    crate::daemon_client::TriggerKind::Heartbeat,
+                    session_id.to_owned(),
+                    window,
+                    cx,
+                );
+            }
+            ContextAction::WatchPr => {
+                self.open_trigger_dialog_for_session(
+                    crate::daemon_client::TriggerKind::PrWatch,
+                    session_id.to_owned(),
+                    window,
+                    cx,
+                );
             }
         }
     }

@@ -30,31 +30,18 @@ pub(super) struct PendingPermission {
 
 pub(super) enum PermissionReply {
     Harness(AcpReply),
-    Schedule(tokio::sync::oneshot::Sender<bool>),
 }
 
 impl PendingPermission {
-    fn answer(self, option_id: &str, decision: PermissionDecision) -> Result<(), AcpError> {
+    fn answer(self, option_id: &str, _decision: PermissionDecision) -> Result<(), AcpError> {
         match self.reply {
             PermissionReply::Harness(reply) => reply.answer(option_id),
-            PermissionReply::Schedule(reply) => {
-                if reply
-                    .send(
-                        matches!(decision, PermissionDecision::Allow) && option_id == "allow_once",
-                    )
-                    .is_err()
-                {
-                    tracing::debug!("Schedule caller disconnected");
-                }
-                Ok(())
-            }
         }
     }
 
     fn cancel(self) -> Result<(), AcpError> {
         match self.reply {
             PermissionReply::Harness(reply) => reply.cancel(),
-            PermissionReply::Schedule(_) => Ok(()),
         }
     }
 }
@@ -249,6 +236,21 @@ pub(super) fn parse_permission_request(
     (tool_call_id, title, options)
 }
 
+pub(super) fn deny_unattended(reply: AcpReply, params: &Value) {
+    let (_, _, options) = parse_permission_request(params);
+    let denial = options
+        .iter()
+        .find(|option| option.kind == "reject_once")
+        .or_else(|| options.iter().find(|option| option.kind == "reject_always"));
+    let result = match denial {
+        Some(option) => reply.answer(&option.option_id),
+        None => reply.cancel(),
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed to deny unattended permission");
+    }
+}
+
 fn pick_permission_option(
     options: &[PermissionOptionDto],
     decision: PermissionDecision,
@@ -264,68 +266,6 @@ fn pick_permission_option(
 }
 
 impl SessionManager {
-    pub(crate) async fn approve_schedule(
-        self: &std::sync::Arc<Self>,
-        id: &str,
-        title: String,
-    ) -> Result<(), String> {
-        let entry = self.lookup(id).await.map_err(|_| "Unknown Session")?;
-        let mut record = entry.record.lock().await;
-        if record.unattended.is_some() {
-            self.deny(
-                &mut record,
-                zaino_protocol::DenialReason::InteractivePermissionRequired,
-            );
-            return Err("Unattended turn denied interactive permission".into());
-        }
-        if record.dto.archived || record.archiving || record.acp.is_none() {
-            return Err("Session is no longer live".into());
-        }
-        let mut nonce = [0_u8; 16];
-        getrandom::fill(&mut nonce).map_err(|_| "Cannot request approval")?;
-        let request_id = format!("schedule-{:032x}", u128::from_be_bytes(nonce));
-        let options = [("allow_once", "Create Schedule"), ("reject_once", "Deny")]
-            .into_iter()
-            .map(|(kind, name)| PermissionOptionDto {
-                option_id: kind.into(),
-                name: name.into(),
-                kind: kind.into(),
-            })
-            .collect();
-        let (reply, result) = tokio::sync::oneshot::channel();
-        publish_permission(
-            &mut record,
-            &self.notifications,
-            request_id.clone(),
-            None,
-            title,
-            options,
-            PermissionReply::Schedule(reply),
-        );
-        drop(record);
-        let cleanup = SessionPermissionParams {
-            session_id: id.into(),
-            request_id,
-            decision: PermissionDecision::Deny,
-            option_id: None,
-        };
-        let sessions = self.clone();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let _on_disconnect = cancel.clone().drop_guard();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = cancel.cancelled() => (),
-                () = tokio::time::sleep(std::time::Duration::from_secs(120)) => (),
-            }
-            drop(sessions.respond_permission(cleanup).await);
-        });
-        if matches!(result.await, Ok(true)) {
-            Ok(())
-        } else {
-            Err("Schedule approval denied or cancelled".into())
-        }
-    }
-
     /// Answers a pending `session/request_permission` request.
     pub(crate) async fn respond_permission(
         &self,

@@ -266,9 +266,9 @@ pub(super) fn mode_picker_field(
     modes: &[zaino_protocol::SessionSelectionOption],
     cx: &mut Context<TriggersPage>,
 ) -> Div {
-    let has_ask = modes.iter().any(|m| {
-        m.id.eq_ignore_ascii_case("ask") || m.name.to_ascii_lowercase().contains("ask")
-    });
+    let has_ask = modes
+        .iter()
+        .any(|m| m.id.eq_ignore_ascii_case("ask") || m.name.to_ascii_lowercase().contains("ask"));
     let default_label = if has_ask {
         "Ask mode (default)"
     } else {

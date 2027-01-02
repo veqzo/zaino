@@ -122,10 +122,10 @@ pub(super) fn render_details(
     // 3. One muted line: mode, runs, created by
     let mode_text = item.mode.unwrap_or("Ask mode");
     let mut meta_parts = vec![mode_text.to_owned(), item.runs_summary.clone()];
-    if let Some(creator) = item.created_by {
-        if let Some(title) = model.creator_title(creator) {
-            meta_parts.push(format!("Created by {title}"));
-        }
+    if let Some(creator) = item.created_by
+        && let Some(title) = model.creator_title(creator)
+    {
+        meta_parts.push(format!("Created by {title}"));
     }
     details = details.child(
         div()

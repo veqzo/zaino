@@ -91,7 +91,10 @@ pub(super) fn render_inline_delete(
         )
 }
 
-pub(super) fn render_row_menu(item: &RowItem<'_>, cx: &mut Context<TriggersPage>) -> gpui::Deferred {
+pub(super) fn render_row_menu(
+    item: &RowItem<'_>,
+    cx: &mut Context<TriggersPage>,
+) -> gpui::Deferred {
     let key = item.key.clone();
     let edit_key = key.clone();
     let toggle_key = key.clone();

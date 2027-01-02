@@ -64,6 +64,10 @@ mod tests {
 
     #[test]
     fn eased_progress_animates_and_honors_reduce_motion() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Pure unit test without a GPUI TestAppContext"
+        )]
         let start = Instant::now();
         let mid = start + Duration::from_millis(110);
         let end = start + DETAILS_DURATION;

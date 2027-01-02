@@ -123,15 +123,12 @@ pub(crate) fn infer_repeat_from_cron(expr: &str) -> (RepeatKind, String, String,
             && m < 60
             && h < 24
         {
-            return (
-                RepeatKind::Daily,
-                "15".into(),
-                format!("{h:02}:{m:02}"),
-                1,
-            );
+            return (RepeatKind::Daily, "15".into(), format!("{h:02}:{m:02}"), 1);
         }
     }
-    if dom == "*" && mon == "*" && dow == "1-5"
+    if dom == "*"
+        && mon == "*"
+        && dow == "1-5"
         && let (Ok(m), Ok(h)) = (min.parse::<u32>(), hour.parse::<u32>())
         && m < 60
         && h < 24
@@ -143,7 +140,8 @@ pub(crate) fn infer_repeat_from_cron(expr: &str) -> (RepeatKind, String, String,
             1,
         );
     }
-    if dom == "*" && mon == "*"
+    if dom == "*"
+        && mon == "*"
         && let (Ok(m), Ok(h), Ok(d)) = (min.parse::<u32>(), hour.parse::<u32>(), dow.parse::<u8>())
         && m < 60
         && h < 24
@@ -194,15 +192,18 @@ pub(crate) fn next_cron_occurrence(expr: &str, tz: Tz, now_secs: i64) -> Option<
     }
     let minutes = parse_field(parts[0], 0, 59, false)?;
     let hours = parse_field(parts[1], 0, 23, false)?;
-    let doms = parse_field(parts[2], 1, 31, false)?;
+    let month_days = parse_field(parts[2], 1, 31, false)?;
     let months = parse_field(parts[3], 1, 12, false)?;
-    let dows = parse_field(parts[4], 0, 7, true)?;
-    let dom_any = parts[2] == "*";
-    let dow_any = parts[4] == "*";
+    let week_days = parse_field(parts[4], 0, 7, true)?;
+    let month_day_any = parts[2] == "*";
+    let week_day_any = parts[4] == "*";
 
     // Start at the next whole minute strictly after `now_secs`.
     let start_secs = now_secs - now_secs.rem_euclid(60) + 60;
-    let mut dt = Utc.timestamp_opt(start_secs, 0).single()?.with_timezone(&tz);
+    let mut dt = Utc
+        .timestamp_opt(start_secs, 0)
+        .single()?
+        .with_timezone(&tz);
     let end_year = dt.year() + 4;
 
     while dt.year() <= end_year {
@@ -215,13 +216,13 @@ pub(crate) fn next_cron_occurrence(expr: &str, tz: Tz, now_secs: i64) -> Option<
             dt = tz.with_ymd_and_hms(ny, nm, 1, 0, 0, 0).earliest()?;
             continue;
         }
-        let dom_match = doms.contains(dt.day());
-        let dow_match = dows.contains(dt.weekday().num_days_from_sunday());
-        let day_ok = match (dom_any, dow_any) {
+        let month_day_match = month_days.contains(dt.day());
+        let week_day_match = week_days.contains(dt.weekday().num_days_from_sunday());
+        let day_ok = match (month_day_any, week_day_any) {
             (true, true) => true,
-            (true, false) => dow_match,
-            (false, true) => dom_match,
-            (false, false) => dom_match || dow_match,
+            (true, false) => week_day_match,
+            (false, true) => month_day_match,
+            (false, false) => month_day_match || week_day_match,
         };
         if !day_ok {
             dt = (dt + chrono::Duration::days(1))

@@ -22,10 +22,10 @@ use crate::model::triggers::{
 use crate::theme::{colors, tabular_figures, unit};
 use crate::ui::sync_row::PulseRing;
 
+use super::TriggersPage;
 use super::details::render_details;
 use super::motion;
 use super::row_menu::{render_inline_delete, render_row_menu};
-use super::TriggersPage;
 
 #[derive(Clone, Copy)]
 pub(super) struct RowAnim<'a> {
@@ -273,7 +273,10 @@ fn pr_watch_row_item<'a>(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "Row state, focus, and animation maps live on TriggersPage")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Row state, focus, and animation maps live on TriggersPage"
+)]
 pub(super) fn render_section(
     kind: TriggerKind,
     items: Vec<RowItem<'_>>,
@@ -324,7 +327,10 @@ pub(super) fn render_section(
     Some((section, needs_frame))
 }
 
-#[expect(clippy::too_many_arguments, reason = "Row state, focus, and animation maps live on TriggersPage")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Row state, focus, and animation maps live on TriggersPage"
+)]
 fn render_row(
     item: &RowItem<'_>,
     model: &TriggersViewModel,
@@ -356,8 +362,12 @@ fn render_row(
             anim.now
         }
     };
-    let (fade_progress, fade_active) =
-        motion::eased_progress(Some(fade_start), anim.now, motion::ROW_FADE_DURATION, anim.animate);
+    let (fade_progress, fade_active) = motion::eased_progress(
+        Some(fade_start),
+        anim.now,
+        motion::ROW_FADE_DURATION,
+        anim.animate,
+    );
     let row_opacity = fade_progress * if connected { 1.0 } else { 0.5 };
 
     let expanded = model.expanded.as_ref() == Some(&key);
@@ -382,35 +392,13 @@ fn render_row(
     let selector_id = key.id.clone();
 
     let dot = render_dot(&key, item.state.dot, pulses, cx);
-    let name_color = if item.name_found {
-        colors::TEXT
-    } else {
-        colors::TEXT_MUTED
-    };
     let state_color = match item.state.dot {
         TriggerDot::Danger => colors::DANGER,
         TriggerDot::Warning => colors::WARNING,
         TriggerDot::Success | TriggerDot::SuccessPulse => colors::TEXT_2,
         TriggerDot::Muted | TriggerDot::None => colors::TEXT_MUTED,
     };
-
-    let time_selector = format!("trigger-time-{}", key.id);
-    let mut time_el = div()
-        .id(SharedString::from(format!(
-            "trigger-time-{:?}-{}",
-            key.kind, key.id
-        )))
-        .debug_selector(move || time_selector)
-        .flex_shrink_0()
-        .text_size(unit(if item.time_is_mono { 11.0 } else { 12.0 }))
-        .text_color(colors::TEXT_2.to_hsla())
-        .child(item.time_text.clone());
-    if item.time_is_mono {
-        time_el = time_el.font_family(fonts.mono.clone());
-    }
-    let time_el = time_el.tooltip(crate::ui::sync_row::sync_tooltip(SharedString::from(
-        item.time_tooltip.clone(),
-    )));
+    let time_el = render_row_time(&key, item, fonts);
 
     let mut row = div()
         .id(SharedString::from(format!(
@@ -441,76 +429,14 @@ fn render_row(
                     }),
                 )
                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                    let m = event.keystroke.modifiers;
-                    let shift_f10 = event.keystroke.key == "f10"
-                        && m.shift
-                        && !m.control
-                        && !m.platform
-                        && !m.alt;
-                    let menu_key_pressed = event.keystroke.key == "menu"
-                        && !m.shift
-                        && !m.control
-                        && !m.platform
-                        && !m.alt;
-                    if shift_f10 || menu_key_pressed {
-                        this.open_row_menu(key_menu_key.clone(), cx);
-                        cx.stop_propagation();
-                    } else if event.keystroke.key == "escape" && menu_open {
-                        this.close_row_menu(cx);
-                        cx.stop_propagation();
-                    }
+                    handle_row_key(this, event, &key_menu_key, menu_open, cx);
                 }))
         })
         .flex()
         .items_center()
         .gap(unit(10.0))
         .child(dot)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(unit(6.0))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(unit(13.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(name_color.to_hsla())
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(item.name.clone()),
-                        )
-                        .when_some(model.daemon_tag.as_ref(), |el, tag| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(unit(5.0))
-                                    .rounded(unit(5.0))
-                                    .bg(colors::BG_HOVER.to_hsla())
-                                    .text_size(unit(10.0))
-                                    .text_color(colors::TEXT_MUTED.to_hsla())
-                                    .child(tag.clone()),
-                            )
-                        }),
-                )
-                .when(!item.subtitle.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(unit(11.5))
-                            .text_color(colors::TEXT_MUTED.to_hsla())
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(item.subtitle.clone()),
-                    )
-                }),
-        )
+        .child(render_row_labels(item, model.daemon_tag.as_ref()))
         .child(time_el)
         .child(render_row_state(item, state_color));
 
@@ -551,6 +477,102 @@ fn render_row(
         wrapper = wrapper.child(render_details(item, model, fonts, *progress, window, cx));
     }
     (wrapper, fade_active)
+}
+
+fn handle_row_key(
+    page: &mut TriggersPage,
+    event: &gpui::KeyDownEvent,
+    key: &TriggerKey,
+    menu_open: bool,
+    cx: &mut Context<TriggersPage>,
+) {
+    let m = event.keystroke.modifiers;
+    let shift_f10 = event.keystroke.key == "f10" && m.shift && !m.control && !m.platform && !m.alt;
+    let menu_key_pressed =
+        event.keystroke.key == "menu" && !m.shift && !m.control && !m.platform && !m.alt;
+    if shift_f10 || menu_key_pressed {
+        page.open_row_menu(key.clone(), cx);
+        cx.stop_propagation();
+    } else if event.keystroke.key == "escape" && menu_open {
+        page.close_row_menu(cx);
+        cx.stop_propagation();
+    }
+}
+
+fn render_row_time(
+    key: &TriggerKey,
+    item: &RowItem<'_>,
+    fonts: &FontFamilies,
+) -> gpui::Stateful<Div> {
+    let time_selector = format!("trigger-time-{}", key.id);
+    let mut time_el = div()
+        .id(SharedString::from(format!(
+            "trigger-time-{:?}-{}",
+            key.kind, key.id
+        )))
+        .debug_selector(move || time_selector)
+        .flex_shrink_0()
+        .text_size(unit(if item.time_is_mono { 11.0 } else { 12.0 }))
+        .text_color(colors::TEXT_2.to_hsla())
+        .child(item.time_text.clone());
+    if item.time_is_mono {
+        time_el = time_el.font_family(fonts.mono.clone());
+    }
+    time_el.tooltip(crate::ui::sync_row::sync_tooltip(SharedString::from(
+        item.time_tooltip.clone(),
+    )))
+}
+
+fn render_row_labels(item: &RowItem<'_>, daemon_tag: Option<&String>) -> Div {
+    let name_color = if item.name_found {
+        colors::TEXT
+    } else {
+        colors::TEXT_MUTED
+    };
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(unit(6.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(unit(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(name_color.to_hsla())
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(item.name.clone()),
+                )
+                .when_some(daemon_tag, |el, tag| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(unit(5.0))
+                            .rounded(unit(5.0))
+                            .bg(colors::BG_HOVER.to_hsla())
+                            .text_size(unit(10.0))
+                            .text_color(colors::TEXT_MUTED.to_hsla())
+                            .child(tag.clone()),
+                    )
+                }),
+        )
+        .when(!item.subtitle.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(unit(11.5))
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(item.subtitle.clone()),
+            )
+        })
 }
 
 fn render_row_state(item: &RowItem<'_>, state_color: crate::theme::ColorToken) -> Div {

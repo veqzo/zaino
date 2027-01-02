@@ -606,6 +606,52 @@ impl<C: Clock> Engine<C> {
         }
     }
 
+    fn next_runnable(
+        &self,
+        recovering: &std::collections::HashSet<String>,
+        running: &HashMap<tokio::task::Id, ActiveRun>,
+    ) -> Option<(i64, usize)> {
+        self.registry
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.active()
+                    && !recovering.contains(&e.item.id)
+                    && e.watch.as_ref().is_none_or(|w| {
+                        !w.polling && !running.values().any(|r| r.run.heartbeat == e.item.id)
+                    })
+            })
+            .filter_map(|(i, e)| Some((e.item.next_run?, i)))
+            .min()
+    }
+
+    fn expire_running(running: &mut HashMap<tokio::task::Id, ActiveRun>, now: i64) {
+        for active in running.values_mut() {
+            if active.deadline <= now && active.reason.is_none() {
+                active.reason = Some(CancelReason::Timeout);
+                active.cancel.cancel();
+            }
+        }
+    }
+
+    fn next_wake_at(
+        next: Option<(i64, usize)>,
+        running: &HashMap<tokio::task::Id, ActiveRun>,
+        result_deadlines: impl Iterator<Item = i64>,
+    ) -> Option<i64> {
+        let earliest_deadline = running
+            .values()
+            .filter(|a| a.reason.is_none())
+            .map(|a| a.deadline)
+            .chain(result_deadlines)
+            .min();
+        match (next.map(|(at, _)| at), earliest_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     async fn run<F: Future<Output = Delivery> + Send + 'static>(
         mut self,
         mut rx: mpsc::Receiver<Request>,
@@ -625,30 +671,12 @@ impl<C: Clock> Engine<C> {
         while !shutdown.is_cancelled() {
             let now = self.clock.now();
             self.result_wakes.expire(now);
-            for active in running.values_mut() {
-                if active.deadline <= now && active.reason.is_none() {
-                    active.reason = Some(CancelReason::Timeout);
-                    active.cancel.cancel();
-                }
-            }
+            Self::expire_running(&mut running, now);
             if retry.is_none() {
                 retry = self.flush_results(&mut dirty).await;
             }
             self.update_usage_demand(&mut demand);
-            let next = self
-                .registry
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
-                    e.active()
-                        && !recovering.contains(&e.item.id)
-                        && e.watch.as_ref().is_none_or(|w| {
-                            !w.polling && !running.values().any(|r| r.run.heartbeat == e.item.id)
-                        })
-                })
-                .filter_map(|(i, e)| Some((e.item.next_run?, i)))
-                .min();
+            let next = self.next_runnable(&recovering, &running);
             if retry.is_none()
                 && let Some((at, index)) = next
                 && at <= self.clock.now()
@@ -676,16 +704,7 @@ impl<C: Clock> Engine<C> {
                 }
                 continue;
             }
-            let earliest_deadline = running
-                .values()
-                .filter(|a| a.reason.is_none())
-                .map(|a| a.deadline)
-                .chain(self.result_wakes.deadlines())
-                .min();
-            let wake_at = match (next.map(|(at, _)| at), earliest_deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let wake_at = Self::next_wake_at(next, &running, self.result_wakes.deadlines());
             let event = tokio::select! {
                 Some(recovered) = recovery.next() => Event::Recovered(recovered),
                 event = next_event(

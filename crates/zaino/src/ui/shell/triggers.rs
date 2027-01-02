@@ -619,7 +619,9 @@ mod tests {
             .expect("open form");
         app.run_until_parked_with_frame();
         let mut view = VisualTestContext::from_window(window.into(), app);
-        let picker = view.debug_bounds("trigger-picker-mode").expect("mode picker");
+        let picker = view
+            .debug_bounds("trigger-picker-mode")
+            .expect("mode picker");
         view.simulate_click(picker.center(), gpui::Modifiers::default());
         view.run_until_parked_with_frame();
         // Option 0 is the default mode; option 1 is "Plan".
@@ -1632,7 +1634,6 @@ mod tests {
             "{row:?}"
         );
     }
-
 
     #[gpui::test]
     async fn the_time_of_a_trigger_shows_its_zone_and_cron_text_on_hover(app: &mut TestAppContext) {

@@ -307,133 +307,7 @@ fn when_fields(
 
     if form.rule_mode != TriggerRuleMode::OnUsageLimitReset {
         if form.rule_mode == TriggerRuleMode::Cron {
-            let preset_open = form.open_picker == Some(TriggerPicker::Repeat);
-            group = group.child(dropdown_shell(
-                "Repeat",
-                "trigger-picker-repeat",
-                TriggerPicker::Repeat,
-                form.repeat_kind.label().to_owned(),
-                false,
-                preset_open,
-                cx,
-            ));
-            if preset_open {
-                let items: Vec<(String, bool, String)> = RepeatKind::ALL
-                    .into_iter()
-                    .map(|kind| {
-                        (
-                            kind.key().to_owned(),
-                            form.repeat_kind == kind,
-                            kind.label().to_owned(),
-                        )
-                    })
-                    .collect();
-                group = group.child(dropdown_menu(
-                    "trigger-picker-repeat-menu",
-                    items,
-                    cx,
-                    |form, value| {
-                        if let Some(kind) = RepeatKind::from_key(&value) {
-                            form.repeat_kind = kind;
-                            form.sync_repeat_cron();
-                        }
-                    },
-                ));
-            }
-            match form.repeat_kind {
-                RepeatKind::EveryMinutes | RepeatKind::EveryHours => {
-                    let label = if form.repeat_kind == RepeatKind::EveryMinutes {
-                        "Every (minutes, 1–59)"
-                    } else {
-                        "Every (hours, 1–23)"
-                    };
-                    group = group.child(bound_field(
-                        label,
-                        "trigger-input-repeat-interval",
-                        &form.repeat_interval,
-                        "15",
-                        &focus.rule_value,
-                        cx,
-                        |form, text| {
-                            text.clone_into(&mut form.repeat_interval);
-                            form.sync_repeat_cron();
-                        },
-                    ));
-                }
-                RepeatKind::Daily | RepeatKind::Weekdays => {
-                    group = group.child(bound_field(
-                        "Time (HH:MM)",
-                        "trigger-input-repeat-time",
-                        &form.repeat_time,
-                        "09:00",
-                        &focus.rule_value,
-                        cx,
-                        |form, text| {
-                            text.clone_into(&mut form.repeat_time);
-                            form.sync_repeat_cron();
-                        },
-                    ));
-                }
-                RepeatKind::Weekly => {
-                    let day_open = form.open_picker == Some(TriggerPicker::Weekday);
-                    let day_label = WEEKDAYS
-                        .iter()
-                        .find(|(d, _)| *d == form.repeat_weekday)
-                        .map_or("Monday", |(_, name)| *name)
-                        .to_owned();
-                    group = group.child(dropdown_shell(
-                        "Day",
-                        "trigger-picker-weekday",
-                        TriggerPicker::Weekday,
-                        day_label,
-                        false,
-                        day_open,
-                        cx,
-                    ));
-                    if day_open {
-                        let items = WEEKDAYS
-                            .into_iter()
-                            .map(|(d, name)| {
-                                (d.to_string(), form.repeat_weekday == d, name.to_owned())
-                            })
-                            .collect();
-                        group = group.child(dropdown_menu(
-                            "trigger-picker-weekday-menu",
-                            items,
-                            cx,
-                            |form, val| {
-                                if let Ok(d) = val.parse::<u8>() {
-                                    form.repeat_weekday = d % 7;
-                                    form.sync_repeat_cron();
-                                }
-                            },
-                        ));
-                    }
-                    group = group.child(bound_field(
-                        "Time (HH:MM)",
-                        "trigger-input-repeat-time",
-                        &form.repeat_time,
-                        "09:00",
-                        &focus.rule_value,
-                        cx,
-                        |form, text| {
-                            text.clone_into(&mut form.repeat_time);
-                            form.sync_repeat_cron();
-                        },
-                    ));
-                }
-                RepeatKind::Cron => {
-                    group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
-                        "Cron expression (5 fields)",
-                        "trigger-input-rule",
-                        &form.rule_value,
-                        "0 * * * *",
-                        &focus.rule_value,
-                        cx,
-                        |form, text| text.clone_into(&mut form.rule_value),
-                    )));
-                }
-            }
+            group = group.child(repeat_fields(form, focus, fonts, cx));
         } else {
             group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
                 "Date and time (YYYY-MM-DD HH:MM)",
@@ -481,6 +355,140 @@ fn when_fields(
     }
 
     let _ = window;
+    group
+}
+
+fn repeat_fields(
+    form: &CreateTriggerForm,
+    focus: &TriggersFocus,
+    fonts: &FontFamilies,
+    cx: &mut Context<TriggersPage>,
+) -> Div {
+    let preset_open = form.open_picker == Some(TriggerPicker::Repeat);
+    let mut group = div().flex().flex_col().gap(unit(6.0)).child(dropdown_shell(
+        "Repeat",
+        "trigger-picker-repeat",
+        TriggerPicker::Repeat,
+        form.repeat_kind.label().to_owned(),
+        false,
+        preset_open,
+        cx,
+    ));
+    if preset_open {
+        let items: Vec<(String, bool, String)> = RepeatKind::ALL
+            .into_iter()
+            .map(|kind| {
+                (
+                    kind.key().to_owned(),
+                    form.repeat_kind == kind,
+                    kind.label().to_owned(),
+                )
+            })
+            .collect();
+        group = group.child(dropdown_menu(
+            "trigger-picker-repeat-menu",
+            items,
+            cx,
+            |form, value| {
+                if let Some(kind) = RepeatKind::from_key(&value) {
+                    form.repeat_kind = kind;
+                    form.sync_repeat_cron();
+                }
+            },
+        ));
+    }
+    match form.repeat_kind {
+        RepeatKind::EveryMinutes | RepeatKind::EveryHours => {
+            let label = if form.repeat_kind == RepeatKind::EveryMinutes {
+                "Every (minutes, 1–59)"
+            } else {
+                "Every (hours, 1–23)"
+            };
+            group = group.child(bound_field(
+                label,
+                "trigger-input-repeat-interval",
+                &form.repeat_interval,
+                "15",
+                &focus.rule_value,
+                cx,
+                |form, text| {
+                    text.clone_into(&mut form.repeat_interval);
+                    form.sync_repeat_cron();
+                },
+            ));
+        }
+        RepeatKind::Daily | RepeatKind::Weekdays => {
+            group = group.child(bound_field(
+                "Time (HH:MM)",
+                "trigger-input-repeat-time",
+                &form.repeat_time,
+                "09:00",
+                &focus.rule_value,
+                cx,
+                |form, text| {
+                    text.clone_into(&mut form.repeat_time);
+                    form.sync_repeat_cron();
+                },
+            ));
+        }
+        RepeatKind::Weekly => {
+            let day_open = form.open_picker == Some(TriggerPicker::Weekday);
+            let day_label = WEEKDAYS
+                .iter()
+                .find(|(d, _)| *d == form.repeat_weekday)
+                .map_or("Monday", |(_, name)| *name)
+                .to_owned();
+            group = group.child(dropdown_shell(
+                "Day",
+                "trigger-picker-weekday",
+                TriggerPicker::Weekday,
+                day_label,
+                false,
+                day_open,
+                cx,
+            ));
+            if day_open {
+                let items = WEEKDAYS
+                    .into_iter()
+                    .map(|(d, name)| (d.to_string(), form.repeat_weekday == d, name.to_owned()))
+                    .collect();
+                group = group.child(dropdown_menu(
+                    "trigger-picker-weekday-menu",
+                    items,
+                    cx,
+                    |form, val| {
+                        if let Ok(d) = val.parse::<u8>() {
+                            form.repeat_weekday = d % 7;
+                            form.sync_repeat_cron();
+                        }
+                    },
+                ));
+            }
+            group = group.child(bound_field(
+                "Time (HH:MM)",
+                "trigger-input-repeat-time",
+                &form.repeat_time,
+                "09:00",
+                &focus.rule_value,
+                cx,
+                |form, text| {
+                    text.clone_into(&mut form.repeat_time);
+                    form.sync_repeat_cron();
+                },
+            ));
+        }
+        RepeatKind::Cron => {
+            group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
+                "Cron expression (5 fields)",
+                "trigger-input-rule",
+                &form.rule_value,
+                "0 * * * *",
+                &focus.rule_value,
+                cx,
+                |form, text| text.clone_into(&mut form.rule_value),
+            )));
+        }
+    }
     group
 }
 

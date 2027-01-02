@@ -329,7 +329,10 @@ impl CreateTriggerForm {
         match self.parse_time_trigger() {
             Ok(TimeTrigger::At(ts)) => format::format_month_day_time(ts, tz),
             Ok(TimeTrigger::Cron(expr)) => cron::next_cron_occurrence(&expr, tz, now_secs)
-                .map_or_else(|| "—".to_owned(), |ts| format::format_month_day_time(ts, tz)),
+                .map_or_else(
+                    || "—".to_owned(),
+                    |ts| format::format_month_day_time(ts, tz),
+                ),
             Ok(TimeTrigger::OnUsageLimitReset) | Err(_) => "—".to_owned(),
         }
     }
@@ -788,8 +791,7 @@ async fn active_assignments(client: &dyn DaemonClient) -> BTreeMap<String, Lineu
         .lineups
         .into_iter()
         .find(|lineup| Some(&lineup.id) == active.as_ref())
-        .map(|lineup| lineup.roles)
-        .unwrap_or_default()
+        .map_or_default(|lineup| lineup.roles)
 }
 
 fn find<'a, T>(items: &'a [Heartbeat<T>], id: &str) -> Option<&'a Heartbeat<T>> {
@@ -921,7 +923,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn a_session_that_asked_for_a_schedule_is_named_as_its_creator() {
         let mut model = TriggersViewModel::new();
@@ -943,20 +944,22 @@ mod tests {
         form.rule_mode = TriggerRuleMode::At;
         form.rule_value = "2027-01-15 02:00".into();
 
-        assert_eq!(
-            form.preview_when_at("UTC", 1_799_000_000),
-            "Jan 15, 02:00"
-        );
+        assert_eq!(form.preview_when_at("UTC", 1_799_000_000), "Jan 15, 02:00");
         let req = form.build_request().expect("valid once form");
-        match req {
-            CreateTriggerRequest::Heartbeat(hb) => {
-                let expected =
-                    cron::parse_local_datetime("2027-01-15 02:00", "Europe/Berlin".parse().unwrap())
-                        .unwrap();
-                assert_eq!(hb.trigger, TimeTrigger::At(expected));
-            }
-            other => panic!("unexpected request: {other:?}"),
-        }
+        let expected =
+            cron::parse_local_datetime("2027-01-15 02:00", "Europe/Berlin".parse().expect("tz"))
+                .expect("parse");
+        assert_eq!(
+            req,
+            CreateTriggerRequest::Heartbeat(HeartbeatCreate {
+                timezone: Some("Europe/Berlin".into()),
+                mode: None,
+                session_id: "sess-1".into(),
+                prompt: "Check".into(),
+                trigger: TimeTrigger::At(expected),
+                max_runs: 10,
+            })
+        );
 
         // Raw Unix timestamp is rejected in favor of YYYY-MM-DD HH:MM.
         form.rule_value = "1800000000".into();
@@ -968,21 +971,23 @@ mod tests {
 
     #[test]
     fn pr_watch_derives_repo_for_hash_number_and_rejects_stale_edit() {
-        let mut form =
-            CreateTriggerForm::new_with_timezone(TriggerKind::PrWatch, "UTC".to_owned());
+        let mut form = CreateTriggerForm::new_with_timezone(TriggerKind::PrWatch, "UTC".to_owned());
         form.target_id = "sess-1".into();
         form.pr_input = "#535".into();
 
         let req = form
             .build_request_with_repo("veqzo/zaino")
             .expect("derived repo");
-        match req {
-            CreateTriggerRequest::PrWatch(pw) => {
-                assert_eq!(pw.repo, "veqzo/zaino");
-                assert_eq!(pw.number, 535);
-            }
-            other => panic!("unexpected request: {other:?}"),
-        }
+        assert_eq!(
+            req,
+            CreateTriggerRequest::PrWatch(PrWatchCreate {
+                mode: None,
+                session_id: "sess-1".into(),
+                repo: "veqzo/zaino".into(),
+                number: 535,
+                max_runs: 10,
+            })
+        );
 
         // Editing an existing o/r#535 to bare "546" must fail instead of saving #535.
         form.repo = "o/r".into();

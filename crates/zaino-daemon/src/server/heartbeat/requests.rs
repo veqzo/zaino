@@ -364,7 +364,7 @@ mod tests {
         Ok(())
     }
 
-    fn schedule(fields: Value) -> anyhow::Result<ScheduleCreate> {
+    fn schedule(fields: &Value) -> anyhow::Result<ScheduleCreate> {
         let mut config = json!({
             "workspace_id": "ws1", "role": "lead", "prompt": "audit",
             "trigger": {"cron": "* * * * *"}
@@ -387,14 +387,17 @@ mod tests {
             json!({"trigger": {"at": 50}}),
         ] {
             let mut registry = Registry::default();
-            let config = schedule(fields.clone())?;
+            let config = schedule(&fields)?;
             assert!(
                 registry
                     .store_schedule_request(config, "/repo".into(), "s1".into(), 100)
                     .is_err(),
                 "{fields}"
             );
-            assert!(registry.schedule_requests.is_empty());
+            assert_eq!(
+                registry.schedule_requests,
+                [] as [zaino_protocol::ScheduleRequest; 0]
+            );
         }
         Ok(())
     }
@@ -403,14 +406,17 @@ mod tests {
     fn waiting_requests_fit_in_one_frame() -> anyhow::Result<()> {
         let mut registry = Registry::default();
         // Each control character takes six bytes on the wire.
-        let config = schedule(json!({"prompt": "\u{1}".repeat(32 * 1024)}))?;
+        let config = schedule(&json!({"prompt": "\u{1}".repeat(32 * 1024)}))?;
         for _ in 0..MAX_SCHEDULE_REQUESTS {
             drop(registry.store_schedule_request(config.clone(), "/repo".into(), "s1".into(), 0));
         }
         let listed = registry
             .list_schedule_requests(None, &HashSet::new())
             .map_err(|e| anyhow::anyhow!(e.message))?;
-        assert!(!registry.schedule_requests.is_empty());
+        assert_ne!(
+            registry.schedule_requests,
+            [] as [zaino_protocol::ScheduleRequest; 0]
+        );
         assert!(serde_json::to_vec(&listed)?.len() < zaino_protocol::MAX_FRAME_SIZE_BYTES / 2 + 1);
         Ok(())
     }
@@ -435,7 +441,7 @@ mod tests {
         let mut registry = Registry::default();
         let running = HashSet::new();
         let (request, _) = registry
-            .store_schedule_request(schedule(json!({}))?, "/repo".into(), "s1".into(), 0)
+            .store_schedule_request(schedule(&json!({}))?, "/repo".into(), "s1".into(), 0)
             .map_err(|e| anyhow::anyhow!(e.message))?;
         let listed = |registry: &Registry| {
             registry
@@ -461,7 +467,7 @@ mod tests {
     #[test]
     fn a_listed_trigger_carries_its_latest_run() -> anyhow::Result<()> {
         let mut registry = Registry::default();
-        let config = schedule(json!({}))?;
+        let config = schedule(&json!({}))?;
         registry
             .create(Target::Schedule(config), None, None, 0, &HashSet::new())
             .map_err(|e| anyhow::anyhow!(e.message))?;

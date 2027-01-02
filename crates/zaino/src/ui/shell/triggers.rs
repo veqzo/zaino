@@ -9,21 +9,29 @@ use super::ZainoShell;
 impl ZainoShell {
     pub(super) fn reload_triggers(&mut self, cx: &mut gpui::Context<Self>) {
         let session_modes = self.workspace_shell.model.session_modes();
-        let session_titles = self
-            .workspace_shell
-            .model
-            .workspaces()
-            .iter()
-            .flat_map(|w| self.workspace_shell.model.sessions_in(&w.id))
-            .map(|s| {
+        let mut session_titles = std::collections::BTreeMap::new();
+        let mut session_workspaces = std::collections::BTreeMap::new();
+        let mut session_repos = std::collections::BTreeMap::new();
+        for w in self.workspace_shell.model.workspaces() {
+            for s in self.workspace_shell.model.sessions_in(&w.id) {
                 let title = s
                     .title
                     .clone()
                     .filter(|t| !t.trim().is_empty())
                     .unwrap_or_else(|| "Untitled session".to_owned());
-                (s.id.clone(), title)
-            })
-            .collect();
+                session_titles.insert(s.id.clone(), title);
+                session_workspaces.insert(s.id.clone(), w.name.clone());
+                if let Some(repo) = s
+                    .progress
+                    .as_ref()
+                    .and_then(|p| p.binding.as_ref())
+                    .map(|b| b.repo.as_str())
+                    .filter(|r| r.contains('/'))
+                {
+                    session_repos.insert(s.id.clone(), repo.to_owned());
+                }
+            }
+        }
         let workspace_names = self
             .workspace_shell
             .model
@@ -42,6 +50,8 @@ impl ZainoShell {
         self.triggers.update(cx, |page, cx| {
             page.model.session_modes = session_modes;
             page.model.session_titles = session_titles;
+            page.model.session_workspaces = session_workspaces;
+            page.model.session_repos = session_repos;
             page.model.workspace_names = workspace_names;
             page.model.daemon_tag = daemon_tag;
             page.model.disconnected_daemon = disconnected_daemon;
@@ -609,8 +619,13 @@ mod tests {
             .expect("open form");
         app.run_until_parked_with_frame();
         let mut view = VisualTestContext::from_window(window.into(), app);
-        assert!(view.debug_bounds("trigger-input-mode").is_some());
-        let option = view.debug_bounds("trigger-mode-0").expect("mode choice");
+        let picker = view.debug_bounds("trigger-picker-mode").expect("mode picker");
+        view.simulate_click(picker.center(), gpui::Modifiers::default());
+        view.run_until_parked_with_frame();
+        // Option 0 is the default mode; option 1 is "Plan".
+        let option = view
+            .debug_bounds("trigger-picker-mode-menu-opt-1")
+            .expect("mode choice");
         view.simulate_click(option.center(), gpui::Modifiers::default());
         drop(view);
         wait_for(app, window, &rt, |model| {

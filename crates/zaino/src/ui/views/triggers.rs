@@ -280,6 +280,21 @@ impl TriggersPage {
         if let Some(form) = &mut self.model.create_form {
             form.rule_mode = mode;
             form.error = None;
+            form.error_field = None;
+            if mode == TriggerRuleMode::At
+                && crate::model::triggers::cron::parse_local_datetime(
+                    &form.rule_value,
+                    form.timezone.parse().unwrap_or(chrono_tz::Tz::UTC),
+                )
+                .is_none()
+            {
+                let tz = form.timezone.parse().unwrap_or(chrono_tz::Tz::UTC);
+                let next_hour = (current_epoch_seconds() / 3600 + 1) * 3600;
+                form.rule_value =
+                    crate::model::triggers::cron::format_local_datetime(next_hour, tz);
+            } else if mode == TriggerRuleMode::Cron {
+                form.sync_repeat_cron();
+            }
             cx.notify();
         }
     }

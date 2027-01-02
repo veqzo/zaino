@@ -3,27 +3,36 @@
 use gpui::Context;
 
 use crate::daemon_client::{TriggerAction, TriggerKind};
-use crate::model::triggers::{CreateTriggerRequest, PendingDelete, TriggerKey};
+use crate::model::triggers::{CreateTriggerRequest, FormErrorField, PendingDelete, TriggerKey};
 
 use super::{TriggersEvent, TriggersPage, requests};
 
 impl TriggersPage {
     pub(crate) fn submit_create(&mut self, cx: &mut Context<Self>) {
+        let default_repo = self
+            .model
+            .create_form
+            .as_ref()
+            .and_then(|form| self.model.session_repo(form.target_id.trim()))
+            .unwrap_or("")
+            .to_owned();
         let Some(form) = self.model.create_form.as_mut() else {
             return;
         };
         if form.submitting {
             return;
         }
-        let request = match form.build_request() {
+        let request = match form.build_request_with_repo(&default_repo) {
             Ok(request) => request,
-            Err(message) => {
+            Err((field, message)) => {
+                form.error_field = Some(field);
                 form.error = Some(message);
                 cx.notify();
                 return;
             }
         };
         let Some(client) = self.client.clone() else {
+            form.error_field = Some(FormErrorField::General);
             form.error = Some("Not connected to a Daemon.".to_owned());
             cx.notify();
             return;
@@ -33,6 +42,7 @@ impl TriggersPage {
         let is_edit = editing_id.is_some();
         form.submitting = true;
         form.error = None;
+        form.error_field = None;
         cx.notify();
         let future = async move {
             match (request, editing_id) {
@@ -85,6 +95,7 @@ impl TriggersPage {
                 Err(message) => {
                     if let Some(form) = &mut page.model.create_form {
                         form.submitting = false;
+                        form.error_field = Some(FormErrorField::General);
                         form.error = Some(message.clone());
                     }
                     cx.emit(TriggersEvent::Toast {
@@ -96,6 +107,7 @@ impl TriggersPage {
             |page| {
                 if let Some(form) = &mut page.model.create_form {
                     form.submitting = false;
+                    form.error_field = Some(FormErrorField::General);
                     form.error = Some("Request was cancelled.".to_owned());
                 }
             },

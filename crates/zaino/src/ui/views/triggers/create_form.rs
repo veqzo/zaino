@@ -8,23 +8,31 @@ use gpui::{
 use crate::assets::FontFamilies;
 use crate::daemon_client::TriggerKind;
 use crate::model::triggers::{
-    CreateTriggerForm, REPEAT_PRESETS, TriggerPicker, TriggerRuleMode, TriggersViewModel,
+    CreateTriggerForm, FormErrorField, RepeatKind, TriggerPicker, TriggerRuleMode,
+    TriggersViewModel, cron::WEEKDAYS,
 };
 use crate::theme::{colors, unit};
 use crate::ui::components::{Button, button};
 use crate::ui::text_input::text_field;
 
 use super::pickers::{
-    dropdown_menu, dropdown_shell, render_zone_picker, role_picker_field, session_picker_field,
-    workspace_picker_field,
+    dropdown_menu, dropdown_shell, mode_picker_field, render_zone_picker, role_picker_field,
+    session_picker_field, workspace_picker_field,
 };
 use super::{TriggersPage, error_line};
 
 const DIALOG_WIDTH: f32 = 460.0;
 
+fn field_error(form: &CreateTriggerForm, field: FormErrorField) -> Option<Div> {
+    if form.error_field == Some(field) {
+        form.error.clone().map(error_line)
+    } else {
+        None
+    }
+}
+
 /// Focus handles for the create/edit trigger dialog.
 pub(crate) struct TriggersFocus {
-    pub(crate) mode: FocusHandle,
     pub(crate) target_id: FocusHandle,
     pub(crate) pr_number: FocusHandle,
     pub(crate) prompt: FocusHandle,
@@ -35,7 +43,6 @@ pub(crate) struct TriggersFocus {
 impl TriggersFocus {
     pub(super) fn new(cx: &mut Context<TriggersPage>) -> Self {
         Self {
-            mode: cx.focus_handle().tab_stop(true),
             target_id: cx.focus_handle().tab_stop(true),
             pr_number: cx.focus_handle().tab_stop(true),
             prompt: cx.focus_handle().tab_stop(true),
@@ -141,34 +148,41 @@ pub(super) fn render_dialog(
     card = match form.kind {
         TriggerKind::Heartbeat => card
             .child(session_picker_field(form, model, cx))
+            .children(field_error(form, FormErrorField::Target))
             .child(prompt_field(form, focus, cx))
-            .child(when_fields(form, model, focus, fonts, window, cx)),
+            .children(field_error(form, FormErrorField::Prompt))
+            .child(when_fields(form, model, focus, fonts, window, cx))
+            .children(field_error(form, FormErrorField::When)),
         TriggerKind::Schedule => card
             .child(workspace_picker_field(form, model, cx))
-            .child(role_picker_field(form, cx))
+            .children(field_error(form, FormErrorField::Target))
+            .child(role_picker_field(form, model, cx))
+            .children(field_error(form, FormErrorField::Role))
             .child(prompt_field(form, focus, cx))
+            .children(field_error(form, FormErrorField::Prompt))
             .child(when_fields(form, model, focus, fonts, window, cx))
+            .children(field_error(form, FormErrorField::When))
             .child(archive_toggle(form, window, cx)),
-        TriggerKind::PrWatch => {
-            card.child(session_picker_field(form, model, cx))
-                .child(bound_field(
-                    "Pull request",
-                    "trigger-input-pr",
-                    &form.pr_input,
-                    "#535, owner/repo#535 or URL",
-                    &focus.pr_number,
-                    cx,
-                    |form, text| {
-                        text.clone_into(&mut form.pr_input);
-                        if let Some((repo, num)) =
-                            crate::model::triggers::parse_pr_reference(text, form.repo.trim())
-                        {
-                            form.repo = repo;
-                            form.pr_number = num.to_string();
-                        }
-                    },
-                ))
-        }
+        TriggerKind::PrWatch => card
+            .child(session_picker_field(form, model, cx))
+            .children(field_error(form, FormErrorField::Target))
+            .child(bound_field(
+                "Pull request",
+                "trigger-input-pr",
+                &form.pr_input,
+                "#535, owner/repo#535 or URL",
+                &focus.pr_number,
+                cx,
+                |form, text| {
+                    text.clone_into(&mut form.pr_input);
+                    form.pr_number.clear();
+                    if form.error_field == Some(FormErrorField::Pr) {
+                        form.error = None;
+                        form.error_field = None;
+                    }
+                },
+            ))
+            .children(field_error(form, FormErrorField::Pr)),
     };
 
     // Collapsible "More options": Maximum runs and Mode
@@ -183,7 +197,9 @@ pub(super) fn render_dialog(
             .child("Nobody can answer a permission request during a run. The Daemon denies it."),
     );
 
-    if let Some(error) = &form.error {
+    if matches!(form.error_field, None | Some(FormErrorField::General))
+        && let Some(error) = &form.error
+    {
         card = card.child(error_line(error.clone()));
     }
 
@@ -292,73 +308,146 @@ fn when_fields(
     if form.rule_mode != TriggerRuleMode::OnUsageLimitReset {
         if form.rule_mode == TriggerRuleMode::Cron {
             let preset_open = form.open_picker == Some(TriggerPicker::Repeat);
-            let preset_label = if form.custom_cron {
-                "Cron…".to_owned()
-            } else {
-                REPEAT_PRESETS
-                    .iter()
-                    .find(|(_, cron)| *cron == form.rule_value.trim())
-                    .map_or_else(|| "Cron…".to_owned(), |(label, _)| (*label).to_owned())
-            };
             group = group.child(dropdown_shell(
                 "Repeat",
                 "trigger-picker-repeat",
                 TriggerPicker::Repeat,
-                preset_label,
+                form.repeat_kind.label().to_owned(),
                 false,
                 preset_open,
                 cx,
             ));
             if preset_open {
-                let mut items: Vec<(String, bool, String)> = REPEAT_PRESETS
-                    .iter()
-                    .map(|(label, cron)| {
+                let items: Vec<(String, bool, String)> = RepeatKind::ALL
+                    .into_iter()
+                    .map(|kind| {
                         (
-                            (*cron).to_owned(),
-                            !form.custom_cron && form.rule_value.trim() == *cron,
-                            (*label).to_owned(),
+                            kind.key().to_owned(),
+                            form.repeat_kind == kind,
+                            kind.label().to_owned(),
                         )
                     })
                     .collect();
-                items.push(("__cron__".to_owned(), form.custom_cron, "Cron…".to_owned()));
                 group = group.child(dropdown_menu(
                     "trigger-picker-repeat-menu",
                     items,
                     cx,
                     |form, value| {
-                        if value == "__cron__" {
-                            form.custom_cron = true;
-                        } else {
-                            form.custom_cron = false;
-                            form.rule_value = value;
+                        if let Some(kind) = RepeatKind::from_key(&value) {
+                            form.repeat_kind = kind;
+                            form.sync_repeat_cron();
                         }
                     },
                 ));
             }
-            if form.custom_cron {
-                group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
-                    "Cron expression (5 fields)",
-                    "trigger-input-rule",
-                    &form.rule_value,
-                    "0 * * * *",
-                    &focus.rule_value,
-                    cx,
-                    |form, text| text.clone_into(&mut form.rule_value),
-                )));
+            match form.repeat_kind {
+                RepeatKind::EveryMinutes | RepeatKind::EveryHours => {
+                    let label = if form.repeat_kind == RepeatKind::EveryMinutes {
+                        "Every (minutes, 1–59)"
+                    } else {
+                        "Every (hours, 1–23)"
+                    };
+                    group = group.child(bound_field(
+                        label,
+                        "trigger-input-repeat-interval",
+                        &form.repeat_interval,
+                        "15",
+                        &focus.rule_value,
+                        cx,
+                        |form, text| {
+                            text.clone_into(&mut form.repeat_interval);
+                            form.sync_repeat_cron();
+                        },
+                    ));
+                }
+                RepeatKind::Daily | RepeatKind::Weekdays => {
+                    group = group.child(bound_field(
+                        "Time (HH:MM)",
+                        "trigger-input-repeat-time",
+                        &form.repeat_time,
+                        "09:00",
+                        &focus.rule_value,
+                        cx,
+                        |form, text| {
+                            text.clone_into(&mut form.repeat_time);
+                            form.sync_repeat_cron();
+                        },
+                    ));
+                }
+                RepeatKind::Weekly => {
+                    let day_open = form.open_picker == Some(TriggerPicker::Weekday);
+                    let day_label = WEEKDAYS
+                        .iter()
+                        .find(|(d, _)| *d == form.repeat_weekday)
+                        .map_or("Monday", |(_, name)| *name)
+                        .to_owned();
+                    group = group.child(dropdown_shell(
+                        "Day",
+                        "trigger-picker-weekday",
+                        TriggerPicker::Weekday,
+                        day_label,
+                        false,
+                        day_open,
+                        cx,
+                    ));
+                    if day_open {
+                        let items = WEEKDAYS
+                            .into_iter()
+                            .map(|(d, name)| {
+                                (d.to_string(), form.repeat_weekday == d, name.to_owned())
+                            })
+                            .collect();
+                        group = group.child(dropdown_menu(
+                            "trigger-picker-weekday-menu",
+                            items,
+                            cx,
+                            |form, val| {
+                                if let Ok(d) = val.parse::<u8>() {
+                                    form.repeat_weekday = d % 7;
+                                    form.sync_repeat_cron();
+                                }
+                            },
+                        ));
+                    }
+                    group = group.child(bound_field(
+                        "Time (HH:MM)",
+                        "trigger-input-repeat-time",
+                        &form.repeat_time,
+                        "09:00",
+                        &focus.rule_value,
+                        cx,
+                        |form, text| {
+                            text.clone_into(&mut form.repeat_time);
+                            form.sync_repeat_cron();
+                        },
+                    ));
+                }
+                RepeatKind::Cron => {
+                    group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
+                        "Cron expression (5 fields)",
+                        "trigger-input-rule",
+                        &form.rule_value,
+                        "0 * * * *",
+                        &focus.rule_value,
+                        cx,
+                        |form, text| text.clone_into(&mut form.rule_value),
+                    )));
+                }
             }
         } else {
             group = group.child(div().font_family(fonts.mono.clone()).child(bound_field(
-                "Unix timestamp (seconds)",
+                "Date and time (YYYY-MM-DD HH:MM)",
                 "trigger-input-rule",
                 &form.rule_value,
-                "1800000000",
+                "2027-01-15 08:00",
                 &focus.rule_value,
                 cx,
                 |form, text| text.clone_into(&mut form.rule_value),
             )));
         }
 
-        let preview = form.preview_when(&model.client_timezone);
+        let now_secs = super::current_epoch_seconds();
+        let preview = form.preview_when_at(&model.client_timezone, now_secs);
 
         let zone_link = div()
             .id("trigger-zone-link")
@@ -399,7 +488,7 @@ fn more_options_section(
     form: &CreateTriggerForm,
     modes: &[zaino_protocol::SessionSelectionOption],
     focus: &TriggersFocus,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<TriggersPage>,
 ) -> Div {
     let mut section = div().flex().flex_col().gap(unit(8.0)).child(
@@ -442,50 +531,12 @@ fn more_options_section(
                 cx,
                 |form, text| text.clone_into(&mut form.max_runs),
             ))
-            .child(mode_fields(form, modes, focus, window, cx));
+            .children(field_error(form, FormErrorField::MaxRuns))
+            .child(mode_picker_field(form, modes, cx))
+            .children(field_error(form, FormErrorField::Mode));
     }
 
     section
-}
-
-fn mode_fields(
-    form: &CreateTriggerForm,
-    modes: &[zaino_protocol::SessionSelectionOption],
-    focus: &TriggersFocus,
-    window: &mut Window,
-    cx: &mut Context<TriggersPage>,
-) -> Div {
-    let mut fields = div().flex().flex_col().gap(unit(6.0)).child(bound_field(
-        "Mode",
-        "trigger-input-mode",
-        &form.mode,
-        "Ask mode (default)",
-        &focus.mode,
-        cx,
-        |form, text| text.clone_into(&mut form.mode),
-    ));
-    if form.kind != TriggerKind::Schedule && !modes.is_empty() {
-        let options = modes.iter().enumerate().map(|(index, option)| {
-            let id = option.id.clone();
-            selected_pill(
-                format!("trigger-mode-{index}").into(),
-                form.mode == id,
-                !form.submitting,
-                window,
-                cx,
-            )
-            .debug_selector(move || format!("trigger-mode-{index}"))
-            .on_click(cx.listener(move |page, _, _, cx| {
-                if let Some(form) = &mut page.model.create_form {
-                    form.mode.clone_from(&id);
-                    cx.notify();
-                }
-            }))
-            .child(option.name.clone())
-        });
-        fields = fields.child(div().flex().flex_wrap().gap(unit(6.0)).children(options));
-    }
-    fields
 }
 
 fn archive_toggle(
@@ -534,23 +585,6 @@ fn prompt_field(
         cx,
         |form, text| text.clone_into(&mut form.prompt),
     )
-}
-
-fn selected_pill(
-    id: SharedString,
-    selected: bool,
-    enabled: bool,
-    window: &mut Window,
-    cx: &mut Context<TriggersPage>,
-) -> gpui::Stateful<Div> {
-    let pill = button(id, Button::Bordered, enabled, window, cx);
-    if selected {
-        pill.bg(colors::ACCENT_PILL_BG.to_hsla())
-            .border_color(colors::ACCENT_BORDER.to_hsla())
-            .text_color(colors::ACCENT_TEXT.to_hsla())
-    } else {
-        pill
-    }
 }
 
 fn form_field(label: &'static str, field: impl gpui::IntoElement) -> Div {

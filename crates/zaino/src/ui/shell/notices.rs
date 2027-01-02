@@ -7,6 +7,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use zaino_protocol::{AttentionKind, SessionAttention};
 
 const MAX_CLICK_WAITERS: usize = 8;
+#[cfg(all(unix, not(target_os = "macos")))]
 const CLICK_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) struct Notices {

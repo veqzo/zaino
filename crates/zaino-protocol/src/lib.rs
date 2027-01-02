@@ -1,5 +1,6 @@
 //! Shared JSON-RPC 2.0 protocol types and handshake primitives for Zaino.
 
+mod attention;
 mod auth;
 mod bind;
 mod completion;

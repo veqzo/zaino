@@ -1,6 +1,7 @@
-use super::{Delivery, Request, UsageEvent, pr_watch, recovery};
+use super::{ActiveRun, CancelReason, Delivery, Registry, Request, UsageEvent, pr_watch, recovery};
 use crate::session::Run;
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -37,5 +38,51 @@ pub(super) async fn next_event(
         Some(result) = polls.next(), if !polls.is_empty() => Event::Polled(result),
         () = timer => Event::Timer,
         request = rx.recv() => request.map_or(Event::Stop, Event::Command),
+    }
+}
+
+pub(super) fn next_runnable(
+    registry: &Registry,
+    recovering: &HashSet<String>,
+    running: &HashMap<tokio::task::Id, ActiveRun>,
+) -> Option<(i64, usize)> {
+    registry
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.active()
+                && !recovering.contains(&e.item.id)
+                && e.watch.as_ref().is_none_or(|w| {
+                    !w.polling && !running.values().any(|r| r.run.heartbeat == e.item.id)
+                })
+        })
+        .filter_map(|(i, e)| Some((e.item.next_run?, i)))
+        .min()
+}
+
+pub(super) fn expire_running(running: &mut HashMap<tokio::task::Id, ActiveRun>, now: i64) {
+    for active in running.values_mut() {
+        if active.deadline <= now && active.reason.is_none() {
+            active.reason = Some(CancelReason::Timeout);
+            active.cancel.cancel();
+        }
+    }
+}
+
+pub(super) fn next_wake_at(
+    next: Option<(i64, usize)>,
+    running: &HashMap<tokio::task::Id, ActiveRun>,
+    result_deadlines: impl Iterator<Item = i64>,
+) -> Option<i64> {
+    let earliest_deadline = running
+        .values()
+        .filter(|a| a.reason.is_none())
+        .map(|a| a.deadline)
+        .chain(result_deadlines)
+        .min();
+    match (next.map(|(at, _)| at), earliest_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }

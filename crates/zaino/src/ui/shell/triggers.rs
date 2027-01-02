@@ -1519,7 +1519,7 @@ mod tests {
     async fn a_request_card_follows_the_active_lineup(app: &mut TestAppContext) {
         let mock = Arc::new(MockDaemonClient::new());
         mock.set_schedule_requests(vec![sample_request("req-1")]);
-        mock.set_lineups(lineup_with_reviewer("claude", "opus"), None);
+        mock.set_lineups(lineup_with_reviewer("alpha", "opus"), None);
         let (window, rt) = open_triggers_shell(app, mock.clone()).await;
         wait_for(app, window, &rt, |m| !m.snapshot.assignments.is_empty());
         window
@@ -1527,12 +1527,12 @@ mod tests {
                 let model = &shell.triggers.read(cx).model;
                 assert_eq!(
                     model.request_summary(&model.snapshot.schedule_requests[0]),
-                    "Workspace not found · reviewer · Claude Code opus · no run limit · archives when done"
+                    "Workspace not found · reviewer · alpha opus · no run limit · archives when done"
                 );
             })
             .expect("read card summary");
 
-        mock.set_lineups(lineup_with_reviewer("codex", "gpt"), None);
+        mock.set_lineups(lineup_with_reviewer("beta", "gpt"), None);
         window
             .update(app, |shell, _, cx| {
                 shell.apply_daemon_notification(
@@ -1545,7 +1545,7 @@ mod tests {
             m.snapshot
                 .assignments
                 .get("reviewer")
-                .is_some_and(|a| a.harness == "codex")
+                .is_some_and(|a| a.harness == "beta")
         });
     }
 
